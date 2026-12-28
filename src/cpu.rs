@@ -11,8 +11,8 @@ pub enum Instruction {
     Assign { dst: u8, src: u8 },
     Or { dst: u8, src: u8 },
     And { dst: u8, src: u8 },
-    ShiftRight { dst: u8, src: u8 },
-    ShiftLeft { dst: u8, src: u8 },
+    ShiftRight { dst: u8 },
+    ShiftLeft { dst: u8 },
     ReverseSub { dst: u8, src: u8 },
     Xor { dst: u8, src: u8 },
 }
@@ -89,18 +89,12 @@ impl Cpu {
                 dst: raw[0] & 0x0F,
                 src: (raw[1] >> 4) & 0x0F,
             },
-            (0x8, 0x6, _) => Instruction::ShiftRight {
-                dst: raw[0] & 0x0F,
-                src: (raw[1] >> 4) & 0x0F,
-            },
+            (0x8, 0x6, _) => Instruction::ShiftRight { dst: raw[0] & 0x0F },
             (0x8, 0x7, _) => Instruction::ReverseSub {
                 dst: raw[0] & 0x0F,
                 src: (raw[1] >> 4) & 0x0F,
             },
-            (0x8, 0xE, _) => Instruction::ShiftLeft {
-                dst: raw[0] & 0x0F,
-                src: (raw[1] >> 4) & 0x0F,
-            },
+            (0x8, 0xE, _) => Instruction::ShiftLeft { dst: raw[0] & 0x0F },
             (0xF, _, 0x65) => Instruction::Load { x: raw[0] & 0x0F },
             (0xF, _, 0x55) => Instruction::Store { x: raw[0] & 0x0F },
             _ => panic!("unknown opcode"),
@@ -145,11 +139,11 @@ impl Cpu {
                 self.registers[dst as usize] =
                     self.registers[src as usize].wrapping_sub(self.registers[dst as usize]);
             }
-            Instruction::ShiftRight { dst, src } => {
-                self.registers[dst as usize] = self.registers[dst as usize] >> 1;
+            Instruction::ShiftRight { dst } => {
+                self.registers[dst as usize] >>= 1;
             }
-            Instruction::ShiftLeft { dst, src } => {
-                self.registers[dst as usize] = self.registers[dst as usize] << 1;
+            Instruction::ShiftLeft { dst } => {
+                self.registers[dst as usize] <<= 1;
             }
         }
     }
