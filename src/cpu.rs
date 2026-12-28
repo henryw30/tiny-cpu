@@ -20,7 +20,7 @@ pub enum Instruction {
 pub struct Cpu {
     registers: [u8; NUM_REGISTERS],
     pc: usize,
-    i: u8,
+    i: u16,
     pub memory: [u8; 4096],
 }
 
@@ -111,13 +111,13 @@ impl Cpu {
         match instr {
             Instruction::Load { x } => {
                 for k in 0..=x {
-                    let idx = (self.i + k) as usize;
+                    let idx = (self.i as usize) + (k as usize);
                     self.registers[k as usize] = self.memory[idx];
                 }
             }
             Instruction::Store { x } => {
                 for k in 0..=x {
-                    let idx = (self.i + k) as usize;
+                    let idx = (self.i as usize) + (k as usize);
                     self.memory[idx] = self.registers[k as usize];
                 }
             }
@@ -146,10 +146,10 @@ impl Cpu {
                     self.registers[src as usize].wrapping_sub(self.registers[dst as usize]);
             }
             Instruction::ShiftRight { dst, src } => {
-                self.registers[dst as usize] = self.registers[src as usize] >> 1;
+                self.registers[dst as usize] = self.registers[dst as usize] >> 1;
             }
             Instruction::ShiftLeft { dst, src } => {
-                self.registers[dst as usize] = self.registers[src as usize] << 1;
+                self.registers[dst as usize] = self.registers[dst as usize] << 1;
             }
         }
     }
