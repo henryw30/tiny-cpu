@@ -1,6 +1,9 @@
 use std::fmt;
 
 const NUM_REGISTERS: usize = 16;
+const SCREEN_WIDTH: usize = 64;
+const SCREEN_HEIGHT: usize = 32;
+const CHAR_WIDTH: u8 = 8;
 
 #[derive(Debug)]
 pub enum AluOp {
@@ -19,6 +22,12 @@ pub enum AluOp {
 pub enum Instruction {
     Load { x: u8 },
     Store { x: u8 },
+    Clear,
+    Jump { nnn: usize },
+    SetX { x: u8, nn: u8 },
+    AddX { x: u8, nn: u8 },
+    SetIndex { nnn: u16 },
+    Draw { x: u8, y: u8, n: u8 },
     Alu { dst: u8, src: u8, op: AluOp },
 }
 
@@ -26,6 +35,8 @@ pub struct Cpu {
     registers: [u8; NUM_REGISTERS],
     pc: usize,
     i: u16,
+    display: [bool; SCREEN_WIDTH * SCREEN_HEIGHT],
+
     pub memory: [u8; 4096],
 }
 
@@ -48,6 +59,7 @@ impl Cpu {
             registers: [0; NUM_REGISTERS],
             pc: 0x200,
             i: 0,
+            display: [false; SCREEN_WIDTH * SCREEN_HEIGHT],
             memory: [0; 4096],
         }
     }
@@ -88,6 +100,24 @@ impl Cpu {
                     op: alu_op,
                 }
             }
+            (0x0, 0x0, 0xE, 0x0) => Instruction::Clear,
+            (0x1, _, _, _) => {
+                let nnn = ((x as usize) << 8) | ((y as usize) << 4) | (n as usize);
+                Instruction::Jump { nnn }
+            }
+            (0x6, _, _, _) => {
+                let nn = (y << 4) | n;
+                Instruction::SetX { x, nn }
+            }
+            (0x7, _, _, _) => {
+                let nn = (y << 4) | n;
+                Instruction::AddX { x, nn }
+            }
+            (0xA, _, _, _) => {
+                let nnn = ((x as u16) << 8) | ((y as u16) << 4) | (n as u16);
+                Instruction::SetIndex { nnn }
+            }
+            (0xD, _, _, _) => Instruction::Draw { x, y, n },
             (0xF, x, _, _) => match lo {
                 0x55 => Instruction::Store { x },
                 0x65 => Instruction::Load { x },
@@ -99,6 +129,52 @@ impl Cpu {
 
     pub fn execute(&mut self, instr: Instruction) {
         match instr {
+            Instruction::Clear => {
+                self.display.fill(false);
+            }
+            Instruction::Jump { nnn } => self.pc = nnn,
+            Instruction::SetX { x, nn } => {
+                self.registers[x as usize] = nn;
+            }
+            Instruction::AddX { x, nn } => {
+                self.registers[x as usize] = self.registers[x as usize].wrapping_add(nn);
+            }
+            Instruction::SetIndex { nnn } => self.i = nnn,
+            Instruction::Draw { x, y, n } => {
+                self.registers[0xF] = 0;
+
+                let (start_x, start_y) = (
+                    self.registers[x as usize] % SCREEN_WIDTH as u8,
+                    self.registers[y as usize] % SCREEN_HEIGHT as u8,
+                );
+
+                for row in 0..n {
+                    let sprite = self.memory[self.i as usize + row as usize];
+                    let draw_y = start_y as usize + row as usize;
+                    if draw_y >= SCREEN_HEIGHT {
+                        break;
+                    }
+
+                    for col in 0..CHAR_WIDTH {
+                        let draw_x = start_x as usize + col as usize;
+                        if draw_x >= SCREEN_WIDTH {
+                            break;
+                        }
+
+                        // Skip if the sprite pixel is off
+                        if (sprite & (0x80 >> col)) == 0 {
+                            continue;
+                        }
+
+                        let display_idx = draw_y * SCREEN_WIDTH + draw_x;
+                        if self.display[display_idx] {
+                            self.registers[0xF] = 1;
+                        }
+
+                        self.display[display_idx] ^= true;
+                    }
+                }
+            }
             Instruction::Load { x } => {
                 for k in 0..=x {
                     let idx = (self.i as usize) + (k as usize);
@@ -128,13 +204,34 @@ impl Cpu {
         }
     }
 
+    pub fn step(&mut self) {
+        let raw = self.fetch();
+        let instr = self.decode(raw);
+        self.execute(instr);
+    }
+
     pub fn run(&mut self) {
         for _ in 0..11 {
-            let raw = self.fetch();
-            let instr = self.decode(raw);
-            self.execute(instr);
+            self.step();
             println!("{}", self);
         }
+    }
+
+    #[cfg(test)]
+    fn render_display(&self) -> String {
+        let mut out = String::with_capacity((SCREEN_WIDTH + 1) * SCREEN_HEIGHT);
+        for row in 0..SCREEN_HEIGHT {
+            for col in 0..SCREEN_WIDTH {
+                let ch = if self.display[row * SCREEN_WIDTH + col] {
+                    '#'
+                } else {
+                    ' '
+                };
+                out.push(ch);
+            }
+            out.push('\n');
+        }
+        out
     }
 }
 
@@ -365,5 +462,177 @@ mod tests {
         assert_eq!(cpu.pc, 0x200 + rom.len());
         assert_eq!(&cpu.registers[0..4], &[3, 0, 4, 9]);
         assert_eq!(&cpu.memory[0x000..0x004], &[3, 0, 4, 9]);
+    }
+
+    #[test]
+    fn decode_display_and_control_opcodes() {
+        let cpu = Cpu::new();
+
+        assert!(matches!(cpu.decode([0x00, 0xE0]), Instruction::Clear));
+        assert!(matches!(
+            cpu.decode([0x12, 0x28]),
+            Instruction::Jump { nnn: 0x228 }
+        ));
+        assert!(matches!(
+            cpu.decode([0x60, 0x0C]),
+            Instruction::SetX { x: 0, nn: 0x0C }
+        ));
+        assert!(matches!(
+            cpu.decode([0x70, 0x09]),
+            Instruction::AddX { x: 0, nn: 0x09 }
+        ));
+        assert!(matches!(
+            cpu.decode([0xA2, 0x2A]),
+            Instruction::SetIndex { nnn: 0x22A }
+        ));
+        assert!(matches!(
+            cpu.decode([0xD0, 0x1F]),
+            Instruction::Draw { x: 0, y: 1, n: 15 }
+        ));
+    }
+
+    #[test]
+    fn execute_clear_jump_set_add_index() {
+        let mut cpu = Cpu::new();
+
+        cpu.display[0] = true;
+        cpu.display[SCREEN_WIDTH * 10 + 20] = true;
+        cpu.execute(Instruction::Clear);
+        assert!(cpu.display.iter().all(|&px| !px));
+
+        cpu.execute(Instruction::Jump { nnn: 0x300 });
+        assert_eq!(cpu.pc, 0x300);
+
+        cpu.execute(Instruction::SetX { x: 0, nn: 0xFE });
+        assert_eq!(cpu.registers[0], 0xFE);
+
+        cpu.registers[0xF] = 0;
+        cpu.execute(Instruction::AddX { x: 0, nn: 0x05 });
+        assert_eq!(cpu.registers[0], 0x03);
+        assert_eq!(cpu.registers[0xF], 0);
+
+        cpu.execute(Instruction::SetIndex { nnn: 0x22A });
+        assert_eq!(cpu.i, 0x22A);
+    }
+
+    #[test]
+    fn execute_draw_collision_and_clipping() {
+        let mut cpu = Cpu::new();
+        cpu.i = 0x300;
+        cpu.memory[0x300] = 0b1010_0000;
+
+        // First draw sets pixels with no collision
+        cpu.registers[0] = 2;
+        cpu.registers[1] = 3;
+        cpu.execute(Instruction::Draw { x: 0, y: 1, n: 1 });
+        assert_eq!(cpu.registers[0xF], 0);
+        assert!(cpu.display[3 * SCREEN_WIDTH + 2]);
+        assert!(!cpu.display[3 * SCREEN_WIDTH + 3]);
+        assert!(cpu.display[3 * SCREEN_WIDTH + 4]);
+
+        // Second draw at the same position XORs them off and sets VF = 1
+        cpu.execute(Instruction::Draw { x: 0, y: 1, n: 1 });
+        assert_eq!(cpu.registers[0xF], 1);
+        assert!(!cpu.display[3 * SCREEN_WIDTH + 2]);
+        assert!(!cpu.display[3 * SCREEN_WIDTH + 4]);
+
+        // Starting coordinates wrap modulo 64 / 32
+        cpu.registers[0] = 66; // 66 % 64 == 2
+        cpu.registers[1] = 35; // 35 % 32 == 3
+        cpu.execute(Instruction::Draw { x: 0, y: 1, n: 1 });
+        assert_eq!(cpu.registers[0xF], 0);
+        assert!(cpu.display[3 * SCREEN_WIDTH + 2]);
+        assert!(cpu.display[3 * SCREEN_WIDTH + 4]);
+
+        // Clipping at right and bottom edges does not wrap mid-sprite or panic
+        cpu.execute(Instruction::Clear);
+        cpu.memory[0x300] = 0xFF;
+        cpu.memory[0x301] = 0xFF;
+        cpu.registers[0] = 62;
+        cpu.registers[1] = 31;
+        cpu.execute(Instruction::Draw { x: 0, y: 1, n: 2 });
+        assert_eq!(cpu.registers[0xF], 0);
+        assert!(cpu.display[31 * SCREEN_WIDTH + 62]);
+        assert!(cpu.display[31 * SCREEN_WIDTH + 63]);
+        assert!(!cpu.display[31 * SCREEN_WIDTH]);
+        assert!(!cpu.display[0]);
+    }
+
+    #[test]
+    fn ibm_logo_rom_renders_correctly() {
+        // Canonical 132-byte IBM Logo CHIP-8 test ROM
+        const IBM_LOGO_ROM: [u8; 132] = [
+            0x00, 0xE0, // 0x200: Clear screen
+            0xA2, 0x2A, // 0x202: I = 0x22A
+            0x60, 0x0C, // 0x204: V0 = 12
+            0x61, 0x08, // 0x206: V1 = 8
+            0xD0, 0x1F, // 0x208: Draw sprite (I, 15) at (V0, V1)
+            0x70, 0x09, // 0x20A: V0 += 9
+            0xA2, 0x39, // 0x20C: I = 0x239
+            0xD0, 0x1F, // 0x20E: Draw sprite (B left, 15)
+            0xA2, 0x48, // 0x210: I = 0x248
+            0x70, 0x08, // 0x212: V0 += 8
+            0xD0, 0x1F, // 0x214: Draw sprite (B right, 15)
+            0x70, 0x04, // 0x216: V0 += 4
+            0xA2, 0x57, // 0x218: I = 0x257
+            0xD0, 0x1F, // 0x21A: Draw sprite (M left, 15)
+            0x70, 0x08, // 0x21C: V0 += 8
+            0xA2, 0x66, // 0x21E: I = 0x266
+            0xD0, 0x1F, // 0x220: Draw sprite (M mid, 15)
+            0x70, 0x08, // 0x222: V0 += 8
+            0xA2, 0x75, // 0x224: I = 0x275
+            0xD0, 0x1F, // 0x226: Draw sprite (M right, 15)
+            0x12, 0x28, // 0x228: Jump to 0x228 (infinite loop)
+            // Sprite data (0x22A..0x284, 6 sprites x 15 bytes)
+            0xFF, 0x00, 0xFF, 0x00, 0x3C, 0x00, 0x3C, 0x00, 0x3C, 0x00, 0x3C, 0x00, 0xFF, 0x00,
+            0xFF, // 0x22A
+            0xFF, 0x00, 0xFE, 0x00, 0x38, 0x00, 0x3F, 0x00, 0x3F, 0x00, 0x38, 0x00, 0xFE, 0x00,
+            0xFF, // 0x239
+            0x80, 0x00, 0xE0, 0x00, 0xE0, 0x00, 0x80, 0x00, 0x80, 0x00, 0xE0, 0x00, 0xE0, 0x00,
+            0x80, // 0x248
+            0xF8, 0x00, 0xFC, 0x00, 0x3E, 0x00, 0x3F, 0x00, 0x3B, 0x00, 0x39, 0x00, 0xF8, 0x00,
+            0xF8, // 0x257
+            0x03, 0x00, 0x07, 0x00, 0x0F, 0x00, 0xBF, 0x00, 0xFB, 0x00, 0xF3, 0x00, 0xE3, 0x00,
+            0x43, // 0x266
+            0xE0, 0x00, 0xE0, 0x00, 0x80, 0x00, 0x80, 0x00, 0x80, 0x00, 0x80, 0x00, 0xE0, 0x00,
+            0xE0, // 0x275
+        ];
+
+        let mut cpu = Cpu::new();
+        cpu.load_rom(&IBM_LOGO_ROM);
+
+        for _ in 0..25 {
+            cpu.step();
+        }
+
+        let rendered = cpu.render_display();
+        println!("{rendered}");
+
+        let expected_rows = [
+            "            ######## #########   #####         #####            ",
+            "            ######## ####### ### ######       ######            ",
+            "              ####     ###   ###   #####     #####              ",
+            "              ####     #######     ####### #######              ",
+            "              ####     #######     ### ####### ###              ",
+            "              ####     ###   ###   ###  #####  ###              ",
+            "            ######## ####### ### #####   ###   #####            ",
+            "            ######## #########   #####    #    #####            ",
+        ];
+        let mut expected = String::new();
+        for row in 0..SCREEN_HEIGHT {
+            if (8..=22).contains(&row) && row % 2 == 0 {
+                expected.push_str(expected_rows[(row - 8) / 2]);
+            } else {
+                expected.push_str(&" ".repeat(SCREEN_WIDTH));
+            }
+            expected.push('\n');
+        }
+
+        assert_eq!(cpu.pc, 0x228);
+        assert_eq!(cpu.i, 0x275);
+        assert_eq!(cpu.registers[0], 49);
+        assert_eq!(cpu.registers[1], 8);
+        assert_eq!(cpu.registers[0xF], 0);
+        assert_eq!(rendered, expected);
     }
 }
