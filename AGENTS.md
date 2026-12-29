@@ -1,0 +1,3 @@
+- This project uses a Nix flake dev environment.
+- Always prefix build, test, and tooling commands with `nix develop -c` (e.g., `nix develop -c cargo build`, `nix develop -c cargo test`).
+- Do not run `nix develop` interactively without `-c`.
