@@ -2,6 +2,7 @@ use std::fmt;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const NUM_REGISTERS: usize = 16;
+const NUM_KEYS: usize = 16;
 const STACK_SIZE: usize = 16;
 const SCREEN_WIDTH: usize = 64;
 const SCREEN_HEIGHT: usize = 32;
@@ -9,6 +10,25 @@ const CHAR_WIDTH: u8 = 8;
 const START_ADDR: u16 = 0x200;
 const FONT_START: u16 = 0x050;
 pub const MAX_ROM_SIZE: usize = 4096 - START_ADDR as usize;
+
+const FONTSET: [u8; 80] = [
+    0xF0, 0x90, 0x90, 0x90, 0xF0, // 0
+    0x20, 0x60, 0x20, 0x20, 0x70, // 1
+    0xF0, 0x10, 0xF0, 0x80, 0xF0, // 2
+    0xF0, 0x10, 0xF0, 0x10, 0xF0, // 3
+    0x90, 0x90, 0xF0, 0x10, 0x10, // 4
+    0xF0, 0x80, 0xF0, 0x10, 0xF0, // 5
+    0xF0, 0x80, 0xF0, 0x90, 0xF0, // 6
+    0xF0, 0x10, 0x20, 0x40, 0x40, // 7
+    0xF0, 0x90, 0xF0, 0x90, 0xF0, // 8
+    0xF0, 0x90, 0xF0, 0x10, 0xF0, // 9
+    0xF0, 0x90, 0xF0, 0x90, 0x90, // A
+    0xE0, 0x90, 0xE0, 0x90, 0xE0, // B
+    0xF0, 0x80, 0x80, 0x80, 0xF0, // C
+    0xE0, 0x90, 0x90, 0x90, 0xE0, // D
+    0xF0, 0x80, 0xF0, 0x80, 0xF0, // E
+    0xF0, 0x80, 0xF0, 0x80, 0x80, // F
+];
 
 #[derive(Debug, Clone, Copy)]
 pub enum AluOp {
@@ -41,6 +61,12 @@ pub enum Instruction {
     JumpVN { nnn: u16 },
     Rand { x: u8, nn: u8 },
     Draw { x: u8, y: u8, n: u8 },
+    SkipIf { x: u8 },
+    SkipIfNot { x: u8 },
+    SetVxDelay { x: u8 },
+    WaitKey { x: u8 },
+    SetDelay { x: u8 },
+    SetSound { x: u8 },
     AddVxI { x: u8 },
     FontI { x: u8 },
     Bcd { x: u8 },
@@ -55,8 +81,12 @@ pub struct Cpu {
     i: u16,
     display: [bool; SCREEN_WIDTH * SCREEN_HEIGHT],
     rng_state: u32,
+    delay_timer: u8,
+    sound_timer: u8,
 
     memory: [u8; 4096],
+    keys: [bool; NUM_KEYS],
+    waiting_key: Option<u8>,
 }
 
 impl fmt::Display for Cpu {
@@ -77,6 +107,10 @@ impl Cpu {
             .unwrap_or(0xACE1)
             .max(1);
 
+        let mut memory = [0; 4096];
+        let font_start = FONT_START as usize;
+        memory[font_start..font_start + FONTSET.len()].copy_from_slice(&FONTSET);
+
         Self {
             registers: [0; NUM_REGISTERS],
             pc: START_ADDR,
@@ -85,7 +119,11 @@ impl Cpu {
             i: 0,
             display: [false; SCREEN_WIDTH * SCREEN_HEIGHT],
             rng_state: seed,
-            memory: [0; 4096],
+            delay_timer: 0,
+            sound_timer: 0,
+            memory,
+            keys: [false; NUM_KEYS],
+            waiting_key: None,
         }
     }
 
@@ -179,12 +217,18 @@ impl Cpu {
                 Instruction::Rand { x, nn }
             }
             (0xD, _, _, _) => Instruction::Draw { x, y, n },
+            (0xE, _, 0x9, 0xE) => Instruction::SkipIf { x },
+            (0xE, _, 0xA, 0x1) => Instruction::SkipIfNot { x },
             (0xF, x, _, _) => match lo {
-                0x55 => Instruction::Store { x },
-                0x65 => Instruction::Load { x },
+                0x07 => Instruction::SetVxDelay { x },
+                0x0A => Instruction::WaitKey { x },
+                0x15 => Instruction::SetDelay { x },
+                0x18 => Instruction::SetSound { x },
                 0x1E => Instruction::AddVxI { x },
                 0x29 => Instruction::FontI { x },
                 0x33 => Instruction::Bcd { x },
+                0x55 => Instruction::Store { x },
+                0x65 => Instruction::Load { x },
                 _ => panic!("unknown opcode: {:#06X}", u16::from_be_bytes(raw)),
             },
             _ => panic!("unknown opcode: {:#06X}", u16::from_be_bytes(raw)),
@@ -276,6 +320,18 @@ impl Cpu {
                     }
                 }
             }
+            Instruction::SkipIf { x } => {
+                let key = (self.registers[x as usize] & 0x0F) as usize;
+                if self.keys[key] {
+                    self.pc += 2;
+                }
+            }
+            Instruction::SkipIfNot { x } => {
+                let key = (self.registers[x as usize] & 0x0F) as usize;
+                if !self.keys[key] {
+                    self.pc += 2;
+                }
+            }
             Instruction::Load { x } => {
                 for k in 0..=x {
                     let idx = (self.i as usize) + (k as usize);
@@ -289,6 +345,33 @@ impl Cpu {
                     self.memory[idx] = self.registers[k as usize];
                 }
                 self.i = self.i.wrapping_add((x as u16) + 1);
+            }
+            Instruction::SetVxDelay { x } => {
+                self.registers[x as usize] = self.delay_timer;
+            }
+            Instruction::WaitKey { x } => match self.waiting_key {
+                // Key is released
+                Some(k) if !self.keys[k as usize] => {
+                    self.registers[x as usize] = k;
+                    self.waiting_key = None;
+                }
+                // Key is still held down
+                Some(_) => {
+                    self.pc -= 2;
+                }
+                // Key is pressed
+                None => {
+                    if let Some(key) = self.keys.iter().position(|&down| down) {
+                        self.waiting_key = Some(key as u8);
+                    }
+                    self.pc -= 2;
+                }
+            },
+            Instruction::SetDelay { x } => {
+                self.delay_timer = self.registers[x as usize];
+            }
+            Instruction::SetSound { x } => {
+                self.sound_timer = self.registers[x as usize];
             }
             Instruction::AddVxI { x } => {
                 self.i = self.i.wrapping_add(self.registers[x as usize] as u16)
@@ -1071,5 +1154,40 @@ mod tests {
         assert_eq!(cpu.registers[1], 8);
         assert_eq!(cpu.registers[0xF], 0);
         assert_eq!(rendered, expected);
+    }
+
+    #[test]
+    fn fontset_loaded_and_fx29_draws_digit() {
+        let mut cpu = Cpu::new();
+        assert_eq!(&cpu.memory[0x050..0x0A0], &FONTSET);
+
+        // Draw glyph '0' at (0, 0)
+        cpu.registers[0] = 0x00;
+        cpu.registers[1] = 0;
+        cpu.registers[2] = 0;
+        cpu.execute(Instruction::FontI { x: 0 });
+        cpu.execute(Instruction::Draw { x: 1, y: 2, n: 5 });
+        assert_eq!(cpu.registers[0xF], 0);
+
+        // Draw glyph 'A' via low-nibble masking (0x1A -> 0x0A) at (6, 0)
+        cpu.registers[0] = 0x1A;
+        cpu.registers[1] = 6;
+        cpu.registers[2] = 0;
+        cpu.execute(Instruction::FontI { x: 0 });
+        cpu.execute(Instruction::Draw { x: 1, y: 2, n: 5 });
+        assert_eq!(cpu.registers[0xF], 0);
+
+        let rendered = cpu.render_display();
+        let rows: Vec<&str> = rendered.lines().take(5).collect();
+        let expected_top_rows = [
+            "####  ####",
+            "#  #  #  #",
+            "#  #  ####",
+            "#  #  #  #",
+            "####  #  #",
+        ];
+        for (row, expected) in rows.iter().zip(expected_top_rows.iter()) {
+            assert_eq!(&row[..expected.len()], *expected);
+        }
     }
 }
