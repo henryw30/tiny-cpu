@@ -56,7 +56,7 @@ pub struct Cpu {
     display: [bool; SCREEN_WIDTH * SCREEN_HEIGHT],
     rng_state: u32,
 
-    pub memory: [u8; 4096],
+    memory: [u8; 4096],
 }
 
 impl fmt::Display for Cpu {
@@ -64,11 +64,7 @@ impl fmt::Display for Cpu {
         write!(
             f,
             "PC: {:#05X} | I: {:#05X} | SP: {:X} | VF: {:02X} | V: {:02X?}",
-            self.pc,
-            self.i,
-            self.sp,
-            self.registers[0xF],
-            self.registers,
+            self.pc, self.i, self.sp, self.registers[0xF], self.registers,
         )
     }
 }
