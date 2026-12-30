@@ -1,28 +1,158 @@
 mod cpu;
 
-use cpu::Cpu;
+use std::env;
+use std::fs;
+use std::process::ExitCode;
 
-fn main() {
-    let rom: Vec<u8> = vec![
-        // Load initial values from memory[0x000..=0x002] into V0..=V2
-        0xF2, 0x65, // 0x200: Load V0..=V2 -> V0 = 10, V1 = 3, V2 = 255, I += 3 -> 0x003
-        // Run all 9 ALU opcodes (8XY_)
-        0x83, 0x00, // 0x202: V3 = V0 (Assign -> V3 = 10, VF unchanged)
-        0x83, 0x11, // 0x204: V3 |= V1 (OR -> 10 | 3 = 11, VF = 0)
-        0x83, 0x02, // 0x206: V3 &= V0 (AND -> 11 & 10 = 10, VF = 0)
-        0x83, 0x13, // 0x208: V3 ^= V1 (XOR -> 10 ^ 3 = 9, VF = 0)
-        0x82, 0x14, // 0x20A: V2 += V1 (Add -> 255 + 3 = 2, VF = 1 overflow)
-        0x80, 0x15, // 0x20C: V0 -= V1 (Sub -> 10 - 3 = 7, VF = 1 no borrow)
-        0x80, 0x16, // 0x20E: V0 = V1 >> 1 (Shift Right -> 3 >> 1 = 1, VF = 1)
-        0x81, 0x07, // 0x210: V1 = V0 - V1 (Reverse Sub -> 1 - 3 = 254, VF = 0 borrow)
-        0x82, 0x1E, // 0x212: V2 = V1 << 1 (Shift Left -> 254 << 1 = 252, VF = 1)
-        // Store results V0..=V3 into memory[0x003..=0x006]
-        0xF3, 0x55, // 0x214: Store V0..=V3 into RAM, I += 4 -> 0x007
-    ];
+use cpu::{Cpu, MAX_ROM_SIZE};
+
+const DEFAULT_MAX_STEPS: usize = 10_000;
+const SCREEN_WIDTH: usize = 64;
+
+struct CliArgs {
+    rom_path: String,
+    max_steps: usize,
+    trace: bool,
+}
+
+fn print_usage() {
+    eprintln!(
+        "Usage: tiny-cpu <rom.ch8> [--steps N] [--trace]\n\
+         \n\
+         Options:\n\
+         \x20 --steps N   Maximum instructions to execute (default: {DEFAULT_MAX_STEPS})\n\
+         \x20 --trace     Print each executed instruction and CPU state\n\
+         \x20 -h, --help  Show this help message"
+    );
+}
+
+fn parse_args() -> Result<Option<CliArgs>, String> {
+    let mut args = env::args().skip(1);
+    let mut rom_path = None;
+    let mut max_steps = DEFAULT_MAX_STEPS;
+    let mut trace = false;
+
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "-h" | "--help" => return Ok(None),
+            "--trace" => trace = true,
+            "--steps" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| "--steps requires a positive integer".to_string())?;
+                let parsed: usize = value
+                    .parse()
+                    .map_err(|_| format!("invalid --steps value: '{value}'"))?;
+                if parsed == 0 {
+                    return Err("--steps must be greater than 0".to_string());
+                }
+                max_steps = parsed;
+            }
+            flag if flag.starts_with('-') => {
+                return Err(format!("unknown option: '{flag}'"));
+            }
+            path => {
+                if rom_path.is_some() {
+                    return Err(format!("unexpected extra argument: '{path}'"));
+                }
+                rom_path = Some(path.to_string());
+            }
+        }
+    }
+
+    let rom_path = rom_path.ok_or_else(|| "missing required <rom.ch8> argument".to_string())?;
+    Ok(Some(CliArgs {
+        rom_path,
+        max_steps,
+        trace,
+    }))
+}
+
+fn print_bordered_display(display: &str) {
+    let border = format!("+{}+", "-".repeat(SCREEN_WIDTH));
+    println!("{border}");
+    for line in display.lines() {
+        println!("|{line}|");
+    }
+    println!("{border}");
+}
+
+fn main() -> ExitCode {
+    let args = match parse_args() {
+        Ok(Some(args)) => args,
+        Ok(None) => {
+            print_usage();
+            return ExitCode::SUCCESS;
+        }
+        Err(err) => {
+            eprintln!("error: {err}\n");
+            print_usage();
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let rom = match fs::read(&args.rom_path) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            eprintln!("error: failed to read '{}': {err}", args.rom_path);
+            return ExitCode::FAILURE;
+        }
+    };
+
+    if rom.is_empty() {
+        eprintln!("error: ROM '{}' is empty", args.rom_path);
+        return ExitCode::FAILURE;
+    }
+
+    if rom.len() > MAX_ROM_SIZE {
+        eprintln!(
+            "error: ROM '{}' is {} bytes (max supported size is {} bytes)",
+            args.rom_path,
+            rom.len(),
+            MAX_ROM_SIZE
+        );
+        return ExitCode::FAILURE;
+    }
+
     let mut cpu = Cpu::new();
     cpu.load_rom(&rom);
-    cpu.memory[0x000] = 0x0A;
-    cpu.memory[0x001] = 0x03;
-    cpu.memory[0x002] = 0xFF;
-    cpu.run();
+
+    let mut steps_executed = 0;
+    let mut self_loop_pc = None;
+
+    for step in 1..=args.max_steps {
+        let (pc_before, raw, instr) = cpu.step_with_trace();
+        steps_executed = step;
+
+        if args.trace {
+            let instr_text = format!("{instr:?}");
+            println!(
+                "[{step:04}] {pc_before:#05X}: {:02X}{:02X} {instr_text:<32} | {cpu}",
+                raw[0], raw[1]
+            );
+        }
+
+        if cpu.pc() == pc_before {
+            self_loop_pc = Some(pc_before);
+            break;
+        }
+    }
+
+    match self_loop_pc {
+        Some(pc) => println!(
+            "Loaded '{}' ({} bytes) — halted at self-loop {pc:#05X} after {steps_executed} steps",
+            args.rom_path,
+            rom.len()
+        ),
+        None => println!(
+            "Loaded '{}' ({} bytes) — reached step limit ({}) after {steps_executed} steps",
+            args.rom_path,
+            rom.len(),
+            args.max_steps
+        ),
+    }
+    println!("{cpu}");
+    print_bordered_display(&cpu.render_display());
+
+    ExitCode::SUCCESS
 }

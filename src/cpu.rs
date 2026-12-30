@@ -8,8 +8,9 @@ const SCREEN_HEIGHT: usize = 32;
 const CHAR_WIDTH: u8 = 8;
 const START_ADDR: u16 = 0x200;
 const FONT_START: u16 = 0x050;
+pub const MAX_ROM_SIZE: usize = 4096 - START_ADDR as usize;
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 pub enum AluOp {
     Assign,
     Or,
@@ -22,7 +23,7 @@ pub enum AluOp {
     Shl,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum Instruction {
     Load { x: u8 },
     Store { x: u8 },
@@ -62,11 +63,12 @@ impl fmt::Display for Cpu {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "PC: {:#05X} | I: {:#05X} | V: {:02X?} | MEM[0..4]: {:02X?}",
+            "PC: {:#05X} | I: {:#05X} | SP: {:X} | VF: {:02X} | V: {:02X?}",
             self.pc,
             self.i,
+            self.sp,
+            self.registers[0xF],
             self.registers,
-            &self.memory[0x000..0x004]
         )
     }
 }
@@ -331,12 +333,25 @@ impl Cpu {
         }
     }
 
-    pub fn step(&mut self) {
-        let raw = self.fetch();
-        let instr = self.decode(raw);
-        self.execute(instr);
+    pub fn pc(&self) -> u16 {
+        self.pc
     }
 
+    pub fn step_with_trace(&mut self) -> (u16, [u8; 2], Instruction) {
+        let pc_before = self.pc;
+        let raw = self.fetch();
+        let instr = self.decode(raw);
+        let trace_instr = instr.clone();
+        self.execute(instr);
+        (pc_before, raw, trace_instr)
+    }
+
+    #[cfg(test)]
+    pub fn step(&mut self) {
+        let _ = self.step_with_trace();
+    }
+
+    #[cfg(test)]
     pub fn run(&mut self) {
         for _ in 0..11 {
             self.step();
@@ -344,8 +359,7 @@ impl Cpu {
         }
     }
 
-    #[cfg(test)]
-    fn render_display(&self) -> String {
+    pub fn render_display(&self) -> String {
         let mut out = String::with_capacity((SCREEN_WIDTH + 1) * SCREEN_HEIGHT);
         for row in 0..SCREEN_HEIGHT {
             for col in 0..SCREEN_WIDTH {
@@ -375,6 +389,25 @@ mod tests {
         assert_eq!(cpu.pc, 0x202);
         assert_eq!(cpu.fetch(), [0x83, 0x00]);
         assert_eq!(cpu.pc, 0x204);
+    }
+
+    #[test]
+    fn step_with_trace_reports_instruction_and_pc() {
+        let mut cpu = Cpu::new();
+        cpu.load_rom(&[0x60, 0x0C, 0x12, 0x02]);
+
+        let (pc_before, raw, instr) = cpu.step_with_trace();
+        assert_eq!(pc_before, 0x200);
+        assert_eq!(raw, [0x60, 0x0C]);
+        assert!(matches!(instr, Instruction::SetX { x: 0, nn: 0x0C }));
+        assert_eq!(cpu.pc(), 0x202);
+        assert_eq!(cpu.registers[0], 0x0C);
+
+        let (pc_before, raw, instr) = cpu.step_with_trace();
+        assert_eq!(pc_before, 0x202);
+        assert_eq!(raw, [0x12, 0x02]);
+        assert!(matches!(instr, Instruction::Jump { nnn: 0x202 }));
+        assert_eq!(cpu.pc(), pc_before);
     }
 
     #[test]
