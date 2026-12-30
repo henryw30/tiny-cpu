@@ -494,13 +494,198 @@ mod tests {
     }
 
     #[test]
+    fn decode_remaining_opcodes() {
+        let cpu = Cpu::new();
+
+        assert!(matches!(cpu.decode([0x00, 0xEE]), Instruction::Ret));
+        assert!(matches!(
+            cpu.decode([0x23, 0x45]),
+            Instruction::Call { nnn: 0x345 }
+        ));
+        assert!(matches!(
+            cpu.decode([0x31, 0xAB]),
+            Instruction::SkipEqual { x: 1, nn: 0xAB }
+        ));
+        assert!(matches!(
+            cpu.decode([0x42, 0xCD]),
+            Instruction::SkipNotEqual { x: 2, nn: 0xCD }
+        ));
+        assert!(matches!(
+            cpu.decode([0x53, 0x40]),
+            Instruction::SkipXY { x: 3, y: 4 }
+        ));
+        assert!(matches!(
+            cpu.decode([0x95, 0x60]),
+            Instruction::SkipNotXY { x: 5, y: 6 }
+        ));
+        assert!(matches!(
+            cpu.decode([0xB3, 0x20]),
+            Instruction::JumpVN { nnn: 0x320 }
+        ));
+        assert!(matches!(
+            cpu.decode([0xC7, 0xF0]),
+            Instruction::Rand { x: 7, nn: 0xF0 }
+        ));
+        assert!(matches!(
+            cpu.decode([0xF8, 0x1E]),
+            Instruction::AddVxI { x: 8 }
+        ));
+        assert!(matches!(
+            cpu.decode([0xF9, 0x29]),
+            Instruction::FontI { x: 9 }
+        ));
+        assert!(matches!(
+            cpu.decode([0xFA, 0x33]),
+            Instruction::Bcd { x: 10 }
+        ));
+    }
+
+    #[test]
+    #[should_panic(expected = "unknown opcode: 0x5011")]
+    fn decode_invalid_skip_xy_panics() {
+        let cpu = Cpu::new();
+        cpu.decode([0x50, 0x11]);
+    }
+
+    #[test]
+    #[should_panic(expected = "unknown opcode: 0x9011")]
+    fn decode_invalid_skip_not_xy_panics() {
+        let cpu = Cpu::new();
+        cpu.decode([0x90, 0x11]);
+    }
+
+    #[test]
+    fn execute_call_and_ret() {
+        let mut cpu = Cpu::new();
+        cpu.pc = 0x202;
+
+        cpu.execute(Instruction::Call { nnn: 0x300 });
+        assert_eq!(cpu.sp, 1);
+        assert_eq!(cpu.stack[0], 0x202);
+        assert_eq!(cpu.pc, 0x300);
+
+        cpu.pc = 0x302;
+        cpu.execute(Instruction::Call { nnn: 0x400 });
+        assert_eq!(cpu.sp, 2);
+        assert_eq!(cpu.stack[1], 0x302);
+        assert_eq!(cpu.pc, 0x400);
+
+        cpu.execute(Instruction::Ret);
+        assert_eq!(cpu.sp, 1);
+        assert_eq!(cpu.pc, 0x302);
+
+        cpu.execute(Instruction::Ret);
+        assert_eq!(cpu.sp, 0);
+        assert_eq!(cpu.pc, 0x202);
+    }
+
+    #[test]
+    fn execute_skip_instructions() {
+        let mut cpu = Cpu::new();
+        cpu.registers[0] = 0x42;
+        cpu.registers[1] = 0x42;
+        cpu.registers[2] = 0x99;
+
+        // 3XNN: SkipEqual
+        cpu.pc = 0x200;
+        cpu.execute(Instruction::SkipEqual { x: 0, nn: 0x42 });
+        assert_eq!(cpu.pc, 0x202);
+        cpu.execute(Instruction::SkipEqual { x: 0, nn: 0x99 });
+        assert_eq!(cpu.pc, 0x202);
+
+        // 4XNN: SkipNotEqual
+        cpu.pc = 0x200;
+        cpu.execute(Instruction::SkipNotEqual { x: 0, nn: 0x99 });
+        assert_eq!(cpu.pc, 0x202);
+        cpu.execute(Instruction::SkipNotEqual { x: 0, nn: 0x42 });
+        assert_eq!(cpu.pc, 0x202);
+
+        // 5XY0: SkipXY
+        cpu.pc = 0x200;
+        cpu.execute(Instruction::SkipXY { x: 0, y: 1 });
+        assert_eq!(cpu.pc, 0x202);
+        cpu.execute(Instruction::SkipXY { x: 0, y: 2 });
+        assert_eq!(cpu.pc, 0x202);
+
+        // 9XY0: SkipNotXY
+        cpu.pc = 0x200;
+        cpu.execute(Instruction::SkipNotXY { x: 0, y: 2 });
+        assert_eq!(cpu.pc, 0x202);
+        cpu.execute(Instruction::SkipNotXY { x: 0, y: 1 });
+        assert_eq!(cpu.pc, 0x202);
+    }
+
+    #[test]
+    fn execute_jump_vn_uses_v0() {
+        let mut cpu = Cpu::new();
+        cpu.registers[0] = 0x04;
+        cpu.registers[3] = 0x99;
+
+        cpu.execute(Instruction::JumpVN { nnn: 0x320 });
+        assert_eq!(cpu.pc, 0x324);
+    }
+
+    #[test]
+    fn execute_rand_applies_mask_deterministically() {
+        let mut cpu = Cpu::new();
+        cpu.rng_state = 0x1234_5678;
+
+        let initial_state = cpu.rng_state;
+        cpu.execute(Instruction::Rand { x: 0, nn: 0x0F });
+        assert_ne!(cpu.rng_state, initial_state);
+        assert_eq!(cpu.registers[0] & !0x0F, 0);
+
+        cpu.execute(Instruction::Rand { x: 1, nn: 0x00 });
+        assert_eq!(cpu.registers[1], 0x00);
+    }
+
+    #[test]
+    fn execute_add_vx_i_and_font_i() {
+        let mut cpu = Cpu::new();
+
+        // AddVxI: normal add, wrapping add, and leaves VF untouched on COSMAC VIP
+        cpu.i = 0x200;
+        cpu.registers[0] = 0x05;
+        cpu.registers[0xF] = 1;
+        cpu.execute(Instruction::AddVxI { x: 0 });
+        assert_eq!(cpu.i, 0x205);
+        assert_eq!(cpu.registers[0xF], 1);
+
+        cpu.i = 0xFFF8;
+        cpu.registers[0] = 0x10;
+        cpu.execute(Instruction::AddVxI { x: 0 });
+        assert_eq!(cpu.i, 0x0008);
+        assert_eq!(cpu.registers[0xF], 1);
+
+        // FontI: low nibble selects 5-byte font sprite offset from FONT_START
+        cpu.registers[0] = 0x00;
+        cpu.execute(Instruction::FontI { x: 0 });
+        assert_eq!(cpu.i, FONT_START);
+
+        cpu.registers[0] = 0x0F;
+        cpu.execute(Instruction::FontI { x: 0 });
+        assert_eq!(cpu.i, FONT_START + 75);
+
+        cpu.registers[0] = 0x1A;
+        cpu.execute(Instruction::FontI { x: 0 });
+        assert_eq!(cpu.i, FONT_START + 50);
+    }
+
+    #[test]
     fn execute_bcd_stores_decimal_digits() {
         let mut cpu = Cpu::new();
         cpu.i = 0x300;
-        cpu.registers[0] = 239;
 
-        cpu.execute(Instruction::Bcd { x: 0 });
-        assert_eq!(&cpu.memory[0x300..0x303], &[2, 3, 9]);
+        for (value, expected) in [
+            (0, [0, 0, 0]),
+            (100, [1, 0, 0]),
+            (239, [2, 3, 9]),
+            (255, [2, 5, 5]),
+        ] {
+            cpu.registers[0] = value;
+            cpu.execute(Instruction::Bcd { x: 0 });
+            assert_eq!(&cpu.memory[0x300..0x303], &expected);
+        }
     }
 
     #[test]
