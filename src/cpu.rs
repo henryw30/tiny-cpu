@@ -1,9 +1,13 @@
 use std::fmt;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 const NUM_REGISTERS: usize = 16;
+const STACK_SIZE: usize = 16;
 const SCREEN_WIDTH: usize = 64;
 const SCREEN_HEIGHT: usize = 32;
 const CHAR_WIDTH: u8 = 8;
+const START_ADDR: u16 = 0x200;
+const FONT_START: u16 = 0x050;
 
 #[derive(Debug)]
 pub enum AluOp {
@@ -23,19 +27,33 @@ pub enum Instruction {
     Load { x: u8 },
     Store { x: u8 },
     Clear,
-    Jump { nnn: usize },
+    Ret,
+    Jump { nnn: u16 },
+    Call { nnn: u16 },
+    SkipEqual { x: u8, nn: u8 },
+    SkipNotEqual { x: u8, nn: u8 },
+    SkipXY { x: u8, y: u8 },
+    SkipNotXY { x: u8, y: u8 },
     SetX { x: u8, nn: u8 },
     AddX { x: u8, nn: u8 },
     SetIndex { nnn: u16 },
+    JumpVN { nnn: u16 },
+    Rand { x: u8, nn: u8 },
     Draw { x: u8, y: u8, n: u8 },
+    AddVxI { x: u8 },
+    FontI { x: u8 },
+    Bcd { x: u8 },
     Alu { dst: u8, src: u8, op: AluOp },
 }
 
 pub struct Cpu {
     registers: [u8; NUM_REGISTERS],
-    pc: usize,
+    pc: u16,
+    sp: usize,
+    stack: [u16; STACK_SIZE],
     i: u16,
     display: [bool; SCREEN_WIDTH * SCREEN_HEIGHT],
+    rng_state: u32,
 
     pub memory: [u8; 4096],
 }
@@ -55,11 +73,20 @@ impl fmt::Display for Cpu {
 
 impl Cpu {
     pub fn new() -> Self {
+        let seed = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.subsec_nanos())
+            .unwrap_or(0xACE1)
+            .max(1);
+
         Self {
             registers: [0; NUM_REGISTERS],
-            pc: 0x200,
+            pc: START_ADDR,
+            sp: 0,
+            stack: [0; STACK_SIZE],
             i: 0,
             display: [false; SCREEN_WIDTH * SCREEN_HEIGHT],
+            rng_state: seed,
             memory: [0; 4096],
         }
     }
@@ -70,8 +97,21 @@ impl Cpu {
         self.memory[start..end].copy_from_slice(rom);
     }
 
+    fn rand_byte(&mut self) -> u8 {
+        // Marsaglia's 32-bit Xorshift algorithm
+        let mut x = self.rng_state;
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        self.rng_state = x;
+        x as u8
+    }
+
     pub fn fetch(&mut self) -> [u8; 2] {
-        let bytes = [self.memory[self.pc], self.memory[self.pc + 1]];
+        let bytes = [
+            self.memory[self.pc as usize],
+            self.memory[self.pc as usize + 1],
+        ];
         self.pc += 2;
         bytes
     }
@@ -101,10 +141,24 @@ impl Cpu {
                 }
             }
             (0x0, 0x0, 0xE, 0x0) => Instruction::Clear,
+            (0x0, 0x0, 0xE, 0xE) => Instruction::Ret,
             (0x1, _, _, _) => {
-                let nnn = ((x as usize) << 8) | ((y as usize) << 4) | (n as usize);
+                let nnn = ((x as u16) << 8) | ((y as u16) << 4) | (n as u16);
                 Instruction::Jump { nnn }
             }
+            (0x2, _, _, _) => {
+                let nnn = ((x as u16) << 8) | ((y as u16) << 4) | (n as u16);
+                Instruction::Call { nnn }
+            }
+            (0x3, _, _, _) => {
+                let nn = (y << 4) | n;
+                Instruction::SkipEqual { x, nn }
+            }
+            (0x4, _, _, _) => {
+                let nn = (y << 4) | n;
+                Instruction::SkipNotEqual { x, nn }
+            }
+            (0x5, _, _, 0x0) => Instruction::SkipXY { x, y },
             (0x6, _, _, _) => {
                 let nn = (y << 4) | n;
                 Instruction::SetX { x, nn }
@@ -113,14 +167,26 @@ impl Cpu {
                 let nn = (y << 4) | n;
                 Instruction::AddX { x, nn }
             }
+            (0x9, _, _, 0x0) => Instruction::SkipNotXY { x, y },
             (0xA, _, _, _) => {
                 let nnn = ((x as u16) << 8) | ((y as u16) << 4) | (n as u16);
                 Instruction::SetIndex { nnn }
+            }
+            (0xB, _, _, _) => {
+                let nnn = ((x as u16) << 8) | ((y as u16) << 4) | (n as u16);
+                Instruction::JumpVN { nnn }
+            }
+            (0xC, _, _, _) => {
+                let nn = (y << 4) | n;
+                Instruction::Rand { x, nn }
             }
             (0xD, _, _, _) => Instruction::Draw { x, y, n },
             (0xF, x, _, _) => match lo {
                 0x55 => Instruction::Store { x },
                 0x65 => Instruction::Load { x },
+                0x1E => Instruction::AddVxI { x },
+                0x29 => Instruction::FontI { x },
+                0x33 => Instruction::Bcd { x },
                 _ => panic!("unknown opcode: {:#06X}", u16::from_be_bytes(raw)),
             },
             _ => panic!("unknown opcode: {:#06X}", u16::from_be_bytes(raw)),
@@ -132,7 +198,38 @@ impl Cpu {
             Instruction::Clear => {
                 self.display.fill(false);
             }
+            Instruction::Ret => {
+                self.sp -= 1;
+                self.pc = self.stack[self.sp];
+            }
             Instruction::Jump { nnn } => self.pc = nnn,
+            Instruction::Call { nnn } => {
+                self.stack[self.sp] = self.pc;
+                self.sp += 1;
+                self.pc = nnn;
+            }
+            Instruction::SkipEqual { x, nn } => {
+                let vx = self.registers[x as usize];
+                if vx == nn {
+                    self.pc += 2;
+                }
+            }
+            Instruction::SkipNotEqual { x, nn } => {
+                let vx = self.registers[x as usize];
+                if vx != nn {
+                    self.pc += 2;
+                }
+            }
+            Instruction::SkipXY { x, y } => {
+                if self.registers[x as usize] == self.registers[y as usize] {
+                    self.pc += 2;
+                }
+            }
+            Instruction::SkipNotXY { x, y } => {
+                if self.registers[x as usize] != self.registers[y as usize] {
+                    self.pc += 2;
+                }
+            }
             Instruction::SetX { x, nn } => {
                 self.registers[x as usize] = nn;
             }
@@ -140,6 +237,12 @@ impl Cpu {
                 self.registers[x as usize] = self.registers[x as usize].wrapping_add(nn);
             }
             Instruction::SetIndex { nnn } => self.i = nnn,
+            Instruction::JumpVN { nnn } => {
+                self.pc = self.registers[0] as u16 + nnn;
+            }
+            Instruction::Rand { x, nn } => {
+                self.registers[x as usize] = self.rand_byte() & nn;
+            }
             Instruction::Draw { x, y, n } => {
                 self.registers[0xF] = 0;
 
@@ -186,6 +289,20 @@ impl Cpu {
                     let idx = (self.i as usize) + (k as usize);
                     self.memory[idx] = self.registers[k as usize];
                 }
+            }
+            Instruction::AddVxI { x } => {
+                self.i = self.i.wrapping_add(self.registers[x as usize] as u16)
+            }
+            Instruction::FontI { x } => {
+                self.i = FONT_START + (self.registers[x as usize] & 0x0F) as u16 * 5;
+            }
+            Instruction::Bcd { x } => {
+                let vx = self.registers[x as usize];
+                let i = self.i as usize;
+
+                self.memory[i] = vx / 100;
+                self.memory[i + 1] = (vx / 10) % 10;
+                self.memory[i + 2] = vx & 10;
             }
             Instruction::Alu { dst, src, op } => {
                 let (vx, vy) = (self.registers[dst as usize], self.registers[src as usize]);
@@ -459,7 +576,7 @@ mod tests {
 
         cpu.run();
 
-        assert_eq!(cpu.pc, 0x200 + rom.len());
+        assert_eq!(cpu.pc as usize, 0x200 + rom.len());
         assert_eq!(&cpu.registers[0..4], &[3, 0, 4, 9]);
         assert_eq!(&cpu.memory[0x000..0x004], &[3, 0, 4, 9]);
     }
