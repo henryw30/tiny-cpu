@@ -18,6 +18,7 @@
           rust-analyzer
 
           pkg-config
+          SDL2
         ];
 
         shellHook = ''
