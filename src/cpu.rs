@@ -283,12 +283,14 @@ impl Cpu {
                     let idx = (self.i as usize) + (k as usize);
                     self.registers[k as usize] = self.memory[idx];
                 }
+                self.i = self.i.wrapping_add((x as u16) + 1);
             }
             Instruction::Store { x } => {
                 for k in 0..=x {
                     let idx = (self.i as usize) + (k as usize);
                     self.memory[idx] = self.registers[k as usize];
                 }
+                self.i = self.i.wrapping_add((x as u16) + 1);
             }
             Instruction::AddVxI { x } => {
                 self.i = self.i.wrapping_add(self.registers[x as usize] as u16)
@@ -302,21 +304,29 @@ impl Cpu {
 
                 self.memory[i] = vx / 100;
                 self.memory[i + 1] = (vx / 10) % 10;
-                self.memory[i + 2] = vx & 10;
+                self.memory[i + 2] = vx % 10;
             }
             Instruction::Alu { dst, src, op } => {
                 let (vx, vy) = (self.registers[dst as usize], self.registers[src as usize]);
-                self.registers[dst as usize] = match op {
-                    AluOp::Assign => vy,
-                    AluOp::Or => vx | vy,
-                    AluOp::And => vx & vy,
-                    AluOp::Xor => vx ^ vy,
-                    AluOp::Add => vx.wrapping_add(vy),
-                    AluOp::Sub => vx.wrapping_sub(vy),
-                    AluOp::SubRev => vy.wrapping_sub(vx),
-                    AluOp::Shr => vx >> 1,
-                    AluOp::Shl => vx << 1,
+                let (result, vf) = match op {
+                    AluOp::Assign => (vy, None),
+                    AluOp::Or => (vx | vy, Some(0)),
+                    AluOp::And => (vx & vy, Some(0)),
+                    AluOp::Xor => (vx ^ vy, Some(0)),
+                    AluOp::Add => {
+                        let (sum, overflow) = vx.overflowing_add(vy);
+                        (sum, Some(u8::from(overflow)))
+                    }
+                    AluOp::Sub => (vx.wrapping_sub(vy), Some(u8::from(vx >= vy))),
+                    AluOp::SubRev => (vy.wrapping_sub(vx), Some(u8::from(vy >= vx))),
+                    AluOp::Shr => (vy >> 1, Some(vy & 0x01)),
+                    AluOp::Shl => (vy << 1, Some(vy >> 7)),
                 };
+
+                self.registers[dst as usize] = result;
+                if let Some(flag) = vf {
+                    self.registers[0xF] = flag;
+                }
             }
         }
     }
@@ -475,10 +485,22 @@ mod tests {
 
         cpu.execute(Instruction::Load { x: 2 });
         assert_eq!(&cpu.registers[0..3], &[0x0A, 0x0B, 0x0C]);
+        assert_eq!(cpu.i, 0x103);
 
         cpu.i = 0x150;
         cpu.execute(Instruction::Store { x: 2 });
         assert_eq!(&cpu.memory[0x150..0x153], &[0x0A, 0x0B, 0x0C]);
+        assert_eq!(cpu.i, 0x153);
+    }
+
+    #[test]
+    fn execute_bcd_stores_decimal_digits() {
+        let mut cpu = Cpu::new();
+        cpu.i = 0x300;
+        cpu.registers[0] = 239;
+
+        cpu.execute(Instruction::Bcd { x: 0 });
+        assert_eq!(&cpu.memory[0x300..0x303], &[2, 3, 9]);
     }
 
     #[test]
@@ -488,34 +510,44 @@ mod tests {
         cpu.registers[0] = 0x0A;
         cpu.registers[1] = 0x03;
 
+        // Assign does not touch VF
+        cpu.registers[0xF] = 1;
         cpu.execute(Instruction::Alu {
             dst: 2,
             src: 0,
             op: AluOp::Assign,
         });
         assert_eq!(cpu.registers[2], 0x0A);
+        assert_eq!(cpu.registers[0xF], 1);
 
+        // OR, AND, XOR always reset VF = 0 on COSMAC VIP
         cpu.execute(Instruction::Alu {
             dst: 2,
             src: 1,
             op: AluOp::Or,
         });
         assert_eq!(cpu.registers[2], 0x0B);
+        assert_eq!(cpu.registers[0xF], 0);
 
+        cpu.registers[0xF] = 1;
         cpu.execute(Instruction::Alu {
             dst: 2,
             src: 0,
             op: AluOp::And,
         });
         assert_eq!(cpu.registers[2], 0x0A);
+        assert_eq!(cpu.registers[0xF], 0);
 
+        cpu.registers[0xF] = 1;
         cpu.execute(Instruction::Alu {
             dst: 2,
             src: 1,
             op: AluOp::Xor,
         });
         assert_eq!(cpu.registers[2], 0x09);
+        assert_eq!(cpu.registers[0xF], 0);
 
+        // Add: overflow sets VF = 1, no overflow sets VF = 0
         cpu.registers[2] = 0xFF;
         cpu.execute(Instruction::Alu {
             dst: 2,
@@ -523,51 +555,123 @@ mod tests {
             op: AluOp::Add,
         });
         assert_eq!(cpu.registers[2], 0x02);
+        assert_eq!(cpu.registers[0xF], 1);
 
+        cpu.execute(Instruction::Alu {
+            dst: 2,
+            src: 1,
+            op: AluOp::Add,
+        });
+        assert_eq!(cpu.registers[2], 0x05);
+        assert_eq!(cpu.registers[0xF], 0);
+
+        // Sub: no borrow (vx >= vy) sets VF = 1, borrow sets VF = 0
         cpu.execute(Instruction::Alu {
             dst: 0,
             src: 1,
             op: AluOp::Sub,
         });
         assert_eq!(cpu.registers[0], 0x07);
+        assert_eq!(cpu.registers[0xF], 1);
 
+        cpu.registers[0] = 0x02;
+        cpu.execute(Instruction::Alu {
+            dst: 0,
+            src: 1,
+            op: AluOp::Sub,
+        });
+        assert_eq!(cpu.registers[0], 0xFF);
+        assert_eq!(cpu.registers[0xF], 0);
+
+        // Shr shifts VY (not VX) into VX and puts shifted-out LSB into VF
+        cpu.registers[0] = 0xAA;
+        cpu.registers[1] = 0x03;
         cpu.execute(Instruction::Alu {
             dst: 0,
             src: 1,
             op: AluOp::Shr,
         });
-        assert_eq!(cpu.registers[0], 0x03);
+        assert_eq!(cpu.registers[0], 0x01);
+        assert_eq!(cpu.registers[0xF], 1);
 
+        // SubRev: vy - vx, VF = 1 if no borrow (vy >= vx), else 0
+        cpu.registers[0] = 0x07;
         cpu.registers[1] = 0x05;
         cpu.execute(Instruction::Alu {
             dst: 1,
             src: 0,
             op: AluOp::SubRev,
         });
-        assert_eq!(cpu.registers[1], 0xFE);
+        assert_eq!(cpu.registers[1], 0x02);
+        assert_eq!(cpu.registers[0xF], 1);
 
+        cpu.registers[0] = 0x01;
+        cpu.registers[1] = 0x05;
+        cpu.execute(Instruction::Alu {
+            dst: 1,
+            src: 0,
+            op: AluOp::SubRev,
+        });
+        assert_eq!(cpu.registers[1], 0xFC);
+        assert_eq!(cpu.registers[0xF], 0);
+
+        // Shl shifts VY (not VX) into VX and puts shifted-out MSB into VF
+        cpu.registers[2] = 0x00;
+        cpu.registers[1] = 0xFE;
         cpu.execute(Instruction::Alu {
             dst: 2,
             src: 1,
             op: AluOp::Shl,
         });
-        assert_eq!(cpu.registers[2], 0x04);
+        assert_eq!(cpu.registers[2], 0xFC);
+        assert_eq!(cpu.registers[0xF], 1);
+    }
+
+    #[test]
+    fn execute_alu_dst_vf_keeps_flag() {
+        let mut cpu = Cpu::new();
+
+        cpu.registers[0xF] = 0xFF;
+        cpu.registers[1] = 0x01;
+        cpu.execute(Instruction::Alu {
+            dst: 0xF,
+            src: 1,
+            op: AluOp::Add,
+        });
+        assert_eq!(cpu.registers[0xF], 1);
+
+        cpu.registers[0xF] = 0x02;
+        cpu.registers[1] = 0x05;
+        cpu.execute(Instruction::Alu {
+            dst: 0xF,
+            src: 1,
+            op: AluOp::Sub,
+        });
+        assert_eq!(cpu.registers[0xF], 0);
+
+        cpu.registers[1] = 0x80;
+        cpu.execute(Instruction::Alu {
+            dst: 0xF,
+            src: 1,
+            op: AluOp::Shl,
+        });
+        assert_eq!(cpu.registers[0xF], 1);
     }
 
     #[test]
     fn run_sample_program() {
         let rom = [
-            0xF2, 0x65, // Load V0..=V2
-            0x83, 0x00, // V3 = V0 -> 10
-            0x83, 0x11, // V3 |= V1 -> 11
-            0x83, 0x02, // V3 &= V0 -> 10
-            0x83, 0x13, // V3 ^= V1 -> 9
-            0x82, 0x14, // V2 += V1 -> 2 (wrapping)
-            0x80, 0x15, // V0 -= V1 -> 7
-            0x80, 0x16, // V0 >>= 1 -> 3
-            0x81, 0x07, // V1 = V0 - V1 -> 0
-            0x82, 0x1E, // V2 <<= 1 -> 4
-            0xF3, 0x55, // Store V0..=V3
+            0xF2, 0x65, // Load V0..=V2, I += 3 -> I = 0x003
+            0x83, 0x00, // V3 = V0 -> 10, VF unchanged
+            0x83, 0x11, // V3 |= V1 -> 11, VF = 0
+            0x83, 0x02, // V3 &= V0 -> 10, VF = 0
+            0x83, 0x13, // V3 ^= V1 -> 9, VF = 0
+            0x82, 0x14, // V2 += V1 -> 2, VF = 1 (overflow)
+            0x80, 0x15, // V0 -= V1 -> 7, VF = 1 (no borrow)
+            0x80, 0x16, // V0 = V1 >> 1 -> 1, VF = 1
+            0x81, 0x07, // V1 = V0 - V1 -> 254, VF = 0 (borrow)
+            0x82, 0x1E, // V2 = V1 << 1 -> 252, VF = 1
+            0xF3, 0x55, // Store V0..=V3 at memory[0x003..=0x006], I += 4 -> I = 0x007
         ];
 
         let mut cpu = Cpu::new();
@@ -577,8 +681,10 @@ mod tests {
         cpu.run();
 
         assert_eq!(cpu.pc as usize, 0x200 + rom.len());
-        assert_eq!(&cpu.registers[0..4], &[3, 0, 4, 9]);
-        assert_eq!(&cpu.memory[0x000..0x004], &[3, 0, 4, 9]);
+        assert_eq!(cpu.i, 0x007);
+        assert_eq!(&cpu.registers[0..4], &[1, 0xFE, 0xFC, 9]);
+        assert_eq!(cpu.registers[0xF], 1);
+        assert_eq!(&cpu.memory[0x003..0x007], &[1, 0xFE, 0xFC, 9]);
     }
 
     #[test]
