@@ -4,38 +4,89 @@ use std::env;
 use std::fs;
 use std::process::ExitCode;
 
-use cpu::{Cpu, MAX_ROM_SIZE};
+use cpu::{Cpu, Instruction, MAX_ROM_SIZE};
+use sdl2::audio::{AudioCallback, AudioSpecDesired};
+use sdl2::event::Event;
+use sdl2::keyboard::Scancode;
+use sdl2::pixels::Color;
+use sdl2::rect::Point;
+use std::time::{Duration, Instant};
 
 const DEFAULT_MAX_STEPS: usize = 10_000;
 const SCREEN_WIDTH: usize = 64;
+const SCREEN_HEIGHT: usize = 32;
+const SCALE: u32 = 10;
+const CYCLES_PER_FRAME: usize = 15;
 
 struct CliArgs {
     rom_path: String,
-    max_steps: usize,
+    max_steps: Option<usize>,
     trace: bool,
+    headless: bool,
 }
 
 fn print_usage() {
     eprintln!(
-        "Usage: tiny-cpu <rom.ch8> [--steps N] [--trace]\n\
+        "Usage: tiny-cpu <rom.ch8> [--steps N] [--trace] [--headless]\n\
          \n\
          Options:\n\
-         \x20 --steps N   Maximum instructions to execute (default: {DEFAULT_MAX_STEPS})\n\
+         \x20 --steps N   Stop after N instructions (headless default: {DEFAULT_MAX_STEPS})\n\
          \x20 --trace     Print each executed instruction and CPU state\n\
+         \x20 --headless  Run without a window and print the final screen\n\
          \x20 -h, --help  Show this help message"
     );
+}
+struct SquareWave {
+    step: f32,
+    phase: f32,
+}
+
+impl AudioCallback for SquareWave {
+    type Channel = f32;
+    fn callback(&mut self, out: &mut [f32]) {
+        for sample in out {
+            *sample = if self.phase < 0.5 { 0.1 } else { -0.1 };
+            self.phase = (self.phase + self.step) % 1.0;
+        }
+    }
+}
+
+// Physical layout 1234/QWER/ASDF/ZXCV -> CHIP-8 123C/456D/789E/A0BF
+fn map_key(code: Scancode) -> Option<usize> {
+    use Scancode::*;
+    Some(match code {
+        Num1 => 0x1,
+        Num2 => 0x2,
+        Num3 => 0x3,
+        Num4 => 0xC,
+        Q => 0x4,
+        W => 0x5,
+        E => 0x6,
+        R => 0xD,
+        A => 0x7,
+        S => 0x8,
+        D => 0x9,
+        F => 0xE,
+        Z => 0xA,
+        X => 0x0,
+        C => 0xB,
+        V => 0xF,
+        _ => return None,
+    })
 }
 
 fn parse_args() -> Result<Option<CliArgs>, String> {
     let mut args = env::args().skip(1);
     let mut rom_path = None;
-    let mut max_steps = DEFAULT_MAX_STEPS;
+    let mut max_steps = None;
     let mut trace = false;
+    let mut headless = false;
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "-h" | "--help" => return Ok(None),
             "--trace" => trace = true,
+            "--headless" => headless = true,
             "--steps" => {
                 let value = args
                     .next()
@@ -46,7 +97,7 @@ fn parse_args() -> Result<Option<CliArgs>, String> {
                 if parsed == 0 {
                     return Err("--steps must be greater than 0".to_string());
                 }
-                max_steps = parsed;
+                max_steps = Some(parsed);
             }
             flag if flag.starts_with('-') => {
                 return Err(format!("unknown option: '{flag}'"));
@@ -65,7 +116,152 @@ fn parse_args() -> Result<Option<CliArgs>, String> {
         rom_path,
         max_steps,
         trace,
+        headless,
     }))
+}
+
+fn load_rom(path: &str) -> Result<Vec<u8>, String> {
+    let rom = fs::read(path).map_err(|err| format!("failed to read '{path}': {err}"))?;
+    if rom.is_empty() {
+        return Err(format!("ROM '{path}' is empty"));
+    }
+    if rom.len() > MAX_ROM_SIZE {
+        return Err(format!(
+            "ROM '{path}' is {} bytes (max supported size is {MAX_ROM_SIZE} bytes)",
+            rom.len()
+        ));
+    }
+    Ok(rom)
+}
+
+/// Runs one instruction. Returns true if it was a jump to itself.
+fn step(cpu: &mut Cpu, count: usize, trace: bool) -> bool {
+    let (pc_before, raw, instr) = cpu.step_with_trace();
+    if trace {
+        let instr_text = format!("{instr:?}");
+        println!(
+            "[{count:04}] {pc_before:#05X}: {:02X}{:02X} {instr_text:<32} | {cpu}",
+            raw[0], raw[1]
+        );
+    }
+    // FX0A also leaves pc unchanged while waiting, so check for a real jump.
+    matches!(instr, Instruction::Jump { nnn } if nnn == pc_before)
+}
+
+fn run_headless(cpu: &mut Cpu, args: &CliArgs) {
+    let max_steps = args.max_steps.unwrap_or(DEFAULT_MAX_STEPS);
+    for count in 1..=max_steps {
+        let halted = step(cpu, count, args.trace);
+        // Keep the delay timer moving so ROMs that wait on it can progress.
+        if count % CYCLES_PER_FRAME == 0 {
+            cpu.tick_timers();
+        }
+        if halted {
+            println!("Halted at self-loop after {count} steps");
+            return;
+        }
+    }
+    println!("Reached step limit ({max_steps})");
+}
+
+fn run_window(cpu: &mut Cpu, args: &CliArgs) -> Result<(), String> {
+    let sdl = sdl2::init()?;
+    let video = sdl.video()?;
+    let audio = sdl.audio()?;
+
+    let window = video
+        .window(
+            "CHIP-8",
+            SCREEN_WIDTH as u32 * SCALE,
+            SCREEN_HEIGHT as u32 * SCALE,
+        )
+        .position_centered()
+        .build()
+        .map_err(|e| e.to_string())?;
+    let mut canvas = window.into_canvas().build().map_err(|e| e.to_string())?;
+    canvas
+        .set_logical_size(SCREEN_WIDTH as u32, SCREEN_HEIGHT as u32)
+        .map_err(|e| e.to_string())?;
+
+    let spec = AudioSpecDesired {
+        freq: Some(44_100),
+        channels: Some(1),
+        samples: Some(512),
+    };
+    let beeper = audio.open_playback(None, &spec, |spec| SquareWave {
+        step: 440.0 / spec.freq as f32,
+        phase: 0.0,
+    })?;
+
+    let mut events = sdl.event_pump()?;
+    let frame = Duration::from_nanos(1_000_000_000 / 60);
+    let mut count = 0;
+    let mut halted = false;
+
+    'running: loop {
+        let start = Instant::now();
+
+        for event in events.poll_iter() {
+            match event {
+                Event::Quit { .. }
+                | Event::KeyDown {
+                    scancode: Some(Scancode::Escape),
+                    ..
+                } => break 'running,
+                Event::KeyDown {
+                    scancode: Some(sc), ..
+                } => {
+                    if let Some(k) = map_key(sc) {
+                        cpu.set_key(k, true);
+                    }
+                }
+                Event::KeyUp {
+                    scancode: Some(sc), ..
+                } => {
+                    if let Some(k) = map_key(sc) {
+                        cpu.set_key(k, false);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // After a self-loop, stop executing but keep the window open.
+        for _ in 0..CYCLES_PER_FRAME {
+            if halted {
+                break;
+            }
+            count += 1;
+            halted = step(cpu, count, args.trace);
+            if args.max_steps == Some(count) {
+                break 'running;
+            }
+        }
+
+        if cpu.sound_active() {
+            beeper.resume();
+        } else {
+            beeper.pause();
+        }
+        cpu.tick_timers();
+
+        canvas.set_draw_color(Color::RGB(0xC7, 0xF0, 0xD8));
+        canvas.clear();
+        canvas.set_draw_color(Color::RGB(0x00, 0x40, 0x20));
+        for (i, &on) in cpu.display().iter().enumerate() {
+            if on {
+                let x = (i % SCREEN_WIDTH) as i32;
+                let y = (i / SCREEN_WIDTH) as i32;
+                canvas.draw_point(Point::new(x, y))?;
+            }
+        }
+        canvas.present();
+
+        if let Some(rest) = frame.checked_sub(start.elapsed()) {
+            std::thread::sleep(rest);
+        }
+    }
+    Ok(())
 }
 
 fn print_bordered_display(display: &str) {
@@ -77,82 +273,33 @@ fn print_bordered_display(display: &str) {
     println!("{border}");
 }
 
-fn main() -> ExitCode {
-    let args = match parse_args() {
-        Ok(Some(args)) => args,
-        Ok(None) => {
-            print_usage();
-            return ExitCode::SUCCESS;
-        }
-        Err(err) => {
-            eprintln!("error: {err}\n");
-            print_usage();
-            return ExitCode::FAILURE;
-        }
+fn run() -> Result<(), String> {
+    let Some(args) = parse_args()? else {
+        print_usage();
+        return Ok(());
     };
-
-    let rom = match fs::read(&args.rom_path) {
-        Ok(bytes) => bytes,
-        Err(err) => {
-            eprintln!("error: failed to read '{}': {err}", args.rom_path);
-            return ExitCode::FAILURE;
-        }
-    };
-
-    if rom.is_empty() {
-        eprintln!("error: ROM '{}' is empty", args.rom_path);
-        return ExitCode::FAILURE;
-    }
-
-    if rom.len() > MAX_ROM_SIZE {
-        eprintln!(
-            "error: ROM '{}' is {} bytes (max supported size is {} bytes)",
-            args.rom_path,
-            rom.len(),
-            MAX_ROM_SIZE
-        );
-        return ExitCode::FAILURE;
-    }
+    let rom = load_rom(&args.rom_path)?;
 
     let mut cpu = Cpu::new();
     cpu.load_rom(&rom);
+    println!("Loaded '{}' ({} bytes)", args.rom_path, rom.len());
 
-    let mut steps_executed = 0;
-    let mut self_loop_pc = None;
+    if args.headless {
+        run_headless(&mut cpu, &args);
+        println!("{cpu}");
+        print_bordered_display(&cpu.render_display());
+        Ok(())
+    } else {
+        run_window(&mut cpu, &args)
+    }
+}
 
-    for step in 1..=args.max_steps {
-        let (pc_before, raw, instr) = cpu.step_with_trace();
-        steps_executed = step;
-
-        if args.trace {
-            let instr_text = format!("{instr:?}");
-            println!(
-                "[{step:04}] {pc_before:#05X}: {:02X}{:02X} {instr_text:<32} | {cpu}",
-                raw[0], raw[1]
-            );
-        }
-
-        if cpu.pc() == pc_before {
-            self_loop_pc = Some(pc_before);
-            break;
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("error: {err}");
+            ExitCode::FAILURE
         }
     }
-
-    match self_loop_pc {
-        Some(pc) => println!(
-            "Loaded '{}' ({} bytes) — halted at self-loop {pc:#05X} after {steps_executed} steps",
-            args.rom_path,
-            rom.len()
-        ),
-        None => println!(
-            "Loaded '{}' ({} bytes) — reached step limit ({}) after {steps_executed} steps",
-            args.rom_path,
-            rom.len(),
-            args.max_steps
-        ),
-    }
-    println!("{cpu}");
-    print_bordered_display(&cpu.render_display());
-
-    ExitCode::SUCCESS
 }

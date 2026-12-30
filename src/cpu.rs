@@ -412,7 +412,8 @@ impl Cpu {
         }
     }
 
-    pub fn pc(&self) -> u16 {
+    #[cfg(test)]
+    fn pc(&self) -> u16 {
         self.pc
     }
 
@@ -452,6 +453,23 @@ impl Cpu {
             out.push('\n');
         }
         out
+    }
+
+    pub fn set_key(&mut self, key: usize, down: bool) {
+        self.keys[key] = down;
+    }
+
+    pub fn display(&self) -> &[bool] {
+        &self.display
+    }
+
+    pub fn sound_active(&self) -> bool {
+        self.sound_timer > 0
+    }
+
+    pub fn tick_timers(&mut self) {
+        self.delay_timer = self.delay_timer.saturating_sub(1);
+        self.sound_timer = self.sound_timer.saturating_sub(1);
     }
 }
 
