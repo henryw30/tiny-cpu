@@ -164,6 +164,38 @@ fn run_headless(cpu: &mut Cpu, args: &CliArgs) {
     println!("Reached step limit ({max_steps})");
 }
 
+struct Profile {
+    tickrate: usize,
+    background: Color,
+    foreground: Color,
+    action_key: usize, // the JSON "a" key
+}
+
+fn profile_for(path: &str) -> Profile {
+    let (tickrate, background, foreground, action_key) = if path.ends_with("slipperyslope.ch8") {
+        (
+            30,
+            Color::RGB(0xB0, 0xE0, 0xE6),
+            Color::RGB(0x00, 0x00, 0x80),
+            0x6,
+        )
+    } else {
+        // Dino Run, also the fallback
+        (
+            15,
+            Color::RGB(0xC7, 0xF0, 0xD8),
+            Color::RGB(0x00, 0x40, 0x20),
+            0x5,
+        )
+    };
+    Profile {
+        tickrate,
+        background,
+        foreground,
+        action_key,
+    }
+}
+
 fn run_window(cpu: &mut Cpu, args: &CliArgs) -> Result<(), String> {
     let sdl = sdl2::init()?;
     let video = sdl.video()?;
@@ -198,6 +230,12 @@ fn run_window(cpu: &mut Cpu, args: &CliArgs) -> Result<(), String> {
     let mut count = 0;
     let mut halted = false;
 
+    let profile = profile_for(&args.rom_path);
+    let key_for = |sc| match sc {
+        Scancode::Space => Some(profile.action_key),
+        _ => map_key(sc),
+    };
+
     'running: loop {
         let start = Instant::now();
 
@@ -211,14 +249,14 @@ fn run_window(cpu: &mut Cpu, args: &CliArgs) -> Result<(), String> {
                 Event::KeyDown {
                     scancode: Some(sc), ..
                 } => {
-                    if let Some(k) = map_key(sc) {
+                    if let Some(k) = key_for(sc) {
                         cpu.set_key(k, true);
                     }
                 }
                 Event::KeyUp {
                     scancode: Some(sc), ..
                 } => {
-                    if let Some(k) = map_key(sc) {
+                    if let Some(k) = key_for(sc) {
                         cpu.set_key(k, false);
                     }
                 }
@@ -227,7 +265,7 @@ fn run_window(cpu: &mut Cpu, args: &CliArgs) -> Result<(), String> {
         }
 
         // After a self-loop, stop executing but keep the window open.
-        for _ in 0..CYCLES_PER_FRAME {
+        for _ in 0..profile.tickrate {
             if halted {
                 break;
             }
@@ -245,9 +283,9 @@ fn run_window(cpu: &mut Cpu, args: &CliArgs) -> Result<(), String> {
         }
         cpu.tick_timers();
 
-        canvas.set_draw_color(Color::RGB(0xC7, 0xF0, 0xD8));
+        canvas.set_draw_color(profile.background);
         canvas.clear();
-        canvas.set_draw_color(Color::RGB(0x00, 0x40, 0x20));
+        canvas.set_draw_color(profile.foreground);
         for (i, &on) in cpu.display().iter().enumerate() {
             if on {
                 let x = (i % SCREEN_WIDTH) as i32;
