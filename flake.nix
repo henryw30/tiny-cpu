@@ -19,7 +19,13 @@
 
           pkg-config
           SDL2
+          mesa
         ];
+
+        __EGL_VENDOR_LIBRARY_DIRS = "${pkgs.mesa}/share/glvnd/egl_vendor.d";
+        LIBGL_DRIVERS_PATH = "${pkgs.mesa}/lib/dri";
+        # Optional: also expose the Freedreno Vulkan ICD if you ever use Vulkan
+        VK_DRIVER_FILES = "${pkgs.mesa}/share/vulkan/icd.d/freedreno_icd.aarch64.json";
 
         shellHook = ''
           echo "Rust development environment"
