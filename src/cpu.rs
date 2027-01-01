@@ -278,10 +278,10 @@ impl Cpu {
                 self.set_reg(x, random);
             }
             Instruction::Draw { x, y, height } => {
-                self.registers[VF] = 0;
-
                 let start_x = self.reg(x) as usize % SCREEN_WIDTH;
                 let start_y = self.reg(y) as usize % SCREEN_HEIGHT;
+
+                self.registers[VF] = 0;
 
                 for row in 0..height as usize {
                     let draw_y = start_y + row;
