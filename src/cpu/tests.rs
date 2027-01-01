@@ -19,101 +19,131 @@ fn step_with_trace_reports_instruction_and_pc() {
     let (pc_before, raw, instr) = cpu.step_with_trace();
     assert_eq!(pc_before, 0x200);
     assert_eq!(raw, [0x60, 0x0C]);
-    assert!(matches!(instr, Instruction::SetX { x: 0, nn: 0x0C }));
-    assert_eq!(cpu.pc(), 0x202);
+    assert_eq!(instr, Instruction::SetReg { x: 0, byte: 0x0C });
+    assert_eq!(cpu.pc, 0x202);
     assert_eq!(cpu.registers[0], 0x0C);
 
     let (pc_before, raw, instr) = cpu.step_with_trace();
     assert_eq!(pc_before, 0x202);
     assert_eq!(raw, [0x12, 0x02]);
-    assert!(matches!(instr, Instruction::Jump { nnn: 0x202 }));
-    assert_eq!(cpu.pc(), pc_before);
+    assert_eq!(instr, Instruction::Jump { addr: 0x202 });
+    assert_eq!(cpu.pc, pc_before);
 }
 
 #[test]
-fn decode_valid_opcodes() {
+fn decode_all_valid_opcodes() {
     let cpu = Cpu::new();
 
-    assert!(matches!(
-        cpu.decode([0xF2, 0x65]),
-        Instruction::Load { x: 2 }
-    ));
-    assert!(matches!(
-        cpu.decode([0xF3, 0x55]),
-        Instruction::Store { x: 3 }
-    ));
-    assert!(matches!(
-        cpu.decode([0x83, 0x10]),
-        Instruction::Alu {
-            dst: 3,
-            src: 1,
-            op: AluOp::Assign
-        }
-    ));
-    assert!(matches!(
-        cpu.decode([0x83, 0x11]),
-        Instruction::Alu {
-            dst: 3,
-            src: 1,
-            op: AluOp::Or
-        }
-    ));
-    assert!(matches!(
-        cpu.decode([0x83, 0x12]),
-        Instruction::Alu {
-            dst: 3,
-            src: 1,
-            op: AluOp::And
-        }
-    ));
-    assert!(matches!(
-        cpu.decode([0x83, 0x13]),
-        Instruction::Alu {
-            dst: 3,
-            src: 1,
-            op: AluOp::Xor
-        }
-    ));
-    assert!(matches!(
-        cpu.decode([0x83, 0x14]),
-        Instruction::Alu {
-            dst: 3,
-            src: 1,
-            op: AluOp::Add
-        }
-    ));
-    assert!(matches!(
-        cpu.decode([0x83, 0x15]),
-        Instruction::Alu {
-            dst: 3,
-            src: 1,
-            op: AluOp::Sub
-        }
-    ));
-    assert!(matches!(
-        cpu.decode([0x83, 0x16]),
-        Instruction::Alu {
-            dst: 3,
-            src: 1,
-            op: AluOp::Shr
-        }
-    ));
-    assert!(matches!(
-        cpu.decode([0x83, 0x17]),
-        Instruction::Alu {
-            dst: 3,
-            src: 1,
-            op: AluOp::SubRev
-        }
-    ));
-    assert!(matches!(
-        cpu.decode([0x83, 0x1E]),
-        Instruction::Alu {
-            dst: 3,
-            src: 1,
-            op: AluOp::Shl
-        }
-    ));
+    let cases = [
+        ([0x00, 0xE0], Instruction::Clear),
+        ([0x00, 0xEE], Instruction::Ret),
+        ([0x12, 0x28], Instruction::Jump { addr: 0x228 }),
+        ([0x23, 0x45], Instruction::Call { addr: 0x345 }),
+        ([0x31, 0xAB], Instruction::SkipEqByte { x: 1, byte: 0xAB }),
+        ([0x42, 0xCD], Instruction::SkipNeByte { x: 2, byte: 0xCD }),
+        ([0x53, 0x40], Instruction::SkipEqReg { x: 3, y: 4 }),
+        ([0x60, 0x0C], Instruction::SetReg { x: 0, byte: 0x0C }),
+        ([0x70, 0x09], Instruction::AddReg { x: 0, byte: 0x09 }),
+        (
+            [0x83, 0x10],
+            Instruction::Alu {
+                dst: 3,
+                src: 1,
+                op: AluOp::Assign,
+            },
+        ),
+        (
+            [0x83, 0x11],
+            Instruction::Alu {
+                dst: 3,
+                src: 1,
+                op: AluOp::Or,
+            },
+        ),
+        (
+            [0x83, 0x12],
+            Instruction::Alu {
+                dst: 3,
+                src: 1,
+                op: AluOp::And,
+            },
+        ),
+        (
+            [0x83, 0x13],
+            Instruction::Alu {
+                dst: 3,
+                src: 1,
+                op: AluOp::Xor,
+            },
+        ),
+        (
+            [0x83, 0x14],
+            Instruction::Alu {
+                dst: 3,
+                src: 1,
+                op: AluOp::Add,
+            },
+        ),
+        (
+            [0x83, 0x15],
+            Instruction::Alu {
+                dst: 3,
+                src: 1,
+                op: AluOp::Sub,
+            },
+        ),
+        (
+            [0x83, 0x16],
+            Instruction::Alu {
+                dst: 3,
+                src: 1,
+                op: AluOp::Shr,
+            },
+        ),
+        (
+            [0x83, 0x17],
+            Instruction::Alu {
+                dst: 3,
+                src: 1,
+                op: AluOp::ReverseSub,
+            },
+        ),
+        (
+            [0x83, 0x1E],
+            Instruction::Alu {
+                dst: 3,
+                src: 1,
+                op: AluOp::Shl,
+            },
+        ),
+        ([0x95, 0x60], Instruction::SkipNeReg { x: 5, y: 6 }),
+        ([0xA2, 0x2A], Instruction::SetIndex { addr: 0x22A }),
+        ([0xB3, 0x20], Instruction::JumpWithV0 { addr: 0x320 }),
+        ([0xC7, 0xF0], Instruction::Rand { x: 7, mask: 0xF0 }),
+        (
+            [0xD0, 0x1F],
+            Instruction::Draw {
+                x: 0,
+                y: 1,
+                height: 15,
+            },
+        ),
+        ([0xE4, 0x9E], Instruction::SkipKeyPressed { x: 4 }),
+        ([0xE5, 0xA1], Instruction::SkipKeyReleased { x: 5 }),
+        ([0xF1, 0x07], Instruction::ReadDelayTimer { x: 1 }),
+        ([0xF2, 0x0A], Instruction::WaitKey { x: 2 }),
+        ([0xF3, 0x15], Instruction::SetDelayTimer { x: 3 }),
+        ([0xF4, 0x18], Instruction::SetSoundTimer { x: 4 }),
+        ([0xF8, 0x1E], Instruction::AddToIndex { x: 8 }),
+        ([0xF9, 0x29], Instruction::SetIndexToFont { x: 9 }),
+        ([0xFA, 0x33], Instruction::StoreBcd { x: 10 }),
+        ([0xF3, 0x55], Instruction::StoreRegs { max_reg: 3 }),
+        ([0xF2, 0x65], Instruction::LoadRegs { max_reg: 2 }),
+    ];
+
+    for (raw, expected) in cases {
+        assert_eq!(cpu.decode(raw), expected, "opcode {raw:02X?}");
+    }
 }
 
 #[test]
@@ -131,69 +161,6 @@ fn decode_unknown_f_opcode_panics() {
 }
 
 #[test]
-fn execute_load_and_store_with_index() {
-    let mut cpu = Cpu::new();
-    cpu.i = 0x100;
-    cpu.memory[0x100..0x103].copy_from_slice(&[0x0A, 0x0B, 0x0C]);
-
-    cpu.execute(Instruction::Load { x: 2 });
-    assert_eq!(&cpu.registers[0..3], &[0x0A, 0x0B, 0x0C]);
-    assert_eq!(cpu.i, 0x103);
-
-    cpu.i = 0x150;
-    cpu.execute(Instruction::Store { x: 2 });
-    assert_eq!(&cpu.memory[0x150..0x153], &[0x0A, 0x0B, 0x0C]);
-    assert_eq!(cpu.i, 0x153);
-}
-
-#[test]
-fn decode_remaining_opcodes() {
-    let cpu = Cpu::new();
-
-    assert!(matches!(cpu.decode([0x00, 0xEE]), Instruction::Ret));
-    assert!(matches!(
-        cpu.decode([0x23, 0x45]),
-        Instruction::Call { nnn: 0x345 }
-    ));
-    assert!(matches!(
-        cpu.decode([0x31, 0xAB]),
-        Instruction::SkipEqual { x: 1, nn: 0xAB }
-    ));
-    assert!(matches!(
-        cpu.decode([0x42, 0xCD]),
-        Instruction::SkipNotEqual { x: 2, nn: 0xCD }
-    ));
-    assert!(matches!(
-        cpu.decode([0x53, 0x40]),
-        Instruction::SkipXY { x: 3, y: 4 }
-    ));
-    assert!(matches!(
-        cpu.decode([0x95, 0x60]),
-        Instruction::SkipNotXY { x: 5, y: 6 }
-    ));
-    assert!(matches!(
-        cpu.decode([0xB3, 0x20]),
-        Instruction::JumpVN { nnn: 0x320 }
-    ));
-    assert!(matches!(
-        cpu.decode([0xC7, 0xF0]),
-        Instruction::Rand { x: 7, nn: 0xF0 }
-    ));
-    assert!(matches!(
-        cpu.decode([0xF8, 0x1E]),
-        Instruction::AddVxI { x: 8 }
-    ));
-    assert!(matches!(
-        cpu.decode([0xF9, 0x29]),
-        Instruction::FontI { x: 9 }
-    ));
-    assert!(matches!(
-        cpu.decode([0xFA, 0x33]),
-        Instruction::Bcd { x: 10 }
-    ));
-}
-
-#[test]
 #[should_panic(expected = "unknown opcode: 0x5011")]
 fn decode_invalid_skip_xy_panics() {
     let cpu = Cpu::new();
@@ -208,17 +175,33 @@ fn decode_invalid_skip_not_xy_panics() {
 }
 
 #[test]
+fn execute_load_and_store_with_index() {
+    let mut cpu = Cpu::new();
+    cpu.i = 0x100;
+    cpu.memory[0x100..0x103].copy_from_slice(&[0x0A, 0x0B, 0x0C]);
+
+    cpu.execute(Instruction::LoadRegs { max_reg: 2 });
+    assert_eq!(&cpu.registers[0..3], &[0x0A, 0x0B, 0x0C]);
+    assert_eq!(cpu.i, 0x103);
+
+    cpu.i = 0x150;
+    cpu.execute(Instruction::StoreRegs { max_reg: 2 });
+    assert_eq!(&cpu.memory[0x150..0x153], &[0x0A, 0x0B, 0x0C]);
+    assert_eq!(cpu.i, 0x153);
+}
+
+#[test]
 fn execute_call_and_ret() {
     let mut cpu = Cpu::new();
     cpu.pc = 0x202;
 
-    cpu.execute(Instruction::Call { nnn: 0x300 });
+    cpu.execute(Instruction::Call { addr: 0x300 });
     assert_eq!(cpu.sp, 1);
     assert_eq!(cpu.stack[0], 0x202);
     assert_eq!(cpu.pc, 0x300);
 
     cpu.pc = 0x302;
-    cpu.execute(Instruction::Call { nnn: 0x400 });
+    cpu.execute(Instruction::Call { addr: 0x400 });
     assert_eq!(cpu.sp, 2);
     assert_eq!(cpu.stack[1], 0x302);
     assert_eq!(cpu.pc, 0x400);
@@ -239,42 +222,117 @@ fn execute_skip_instructions() {
     cpu.registers[1] = 0x42;
     cpu.registers[2] = 0x99;
 
-    // 3XNN: SkipEqual
+    // 3XNN: SkipEqByte
     cpu.pc = 0x200;
-    cpu.execute(Instruction::SkipEqual { x: 0, nn: 0x42 });
+    cpu.execute(Instruction::SkipEqByte { x: 0, byte: 0x42 });
     assert_eq!(cpu.pc, 0x202);
-    cpu.execute(Instruction::SkipEqual { x: 0, nn: 0x99 });
+    cpu.execute(Instruction::SkipEqByte { x: 0, byte: 0x99 });
     assert_eq!(cpu.pc, 0x202);
 
-    // 4XNN: SkipNotEqual
+    // 4XNN: SkipNeByte
     cpu.pc = 0x200;
-    cpu.execute(Instruction::SkipNotEqual { x: 0, nn: 0x99 });
+    cpu.execute(Instruction::SkipNeByte { x: 0, byte: 0x99 });
     assert_eq!(cpu.pc, 0x202);
-    cpu.execute(Instruction::SkipNotEqual { x: 0, nn: 0x42 });
+    cpu.execute(Instruction::SkipNeByte { x: 0, byte: 0x42 });
     assert_eq!(cpu.pc, 0x202);
 
-    // 5XY0: SkipXY
+    // 5XY0: SkipEqReg
     cpu.pc = 0x200;
-    cpu.execute(Instruction::SkipXY { x: 0, y: 1 });
+    cpu.execute(Instruction::SkipEqReg { x: 0, y: 1 });
     assert_eq!(cpu.pc, 0x202);
-    cpu.execute(Instruction::SkipXY { x: 0, y: 2 });
+    cpu.execute(Instruction::SkipEqReg { x: 0, y: 2 });
     assert_eq!(cpu.pc, 0x202);
 
-    // 9XY0: SkipNotXY
+    // 9XY0: SkipNeReg
     cpu.pc = 0x200;
-    cpu.execute(Instruction::SkipNotXY { x: 0, y: 2 });
+    cpu.execute(Instruction::SkipNeReg { x: 0, y: 2 });
     assert_eq!(cpu.pc, 0x202);
-    cpu.execute(Instruction::SkipNotXY { x: 0, y: 1 });
+    cpu.execute(Instruction::SkipNeReg { x: 0, y: 1 });
     assert_eq!(cpu.pc, 0x202);
 }
 
 #[test]
-fn execute_jump_vn_uses_v0() {
+fn execute_keypad_skip_instructions() {
+    let mut cpu = Cpu::new();
+    cpu.registers[0] = 0x15; // low nibble -> key 5
+    cpu.set_key(0x5, true);
+
+    cpu.pc = 0x200;
+    cpu.execute(Instruction::SkipKeyPressed { x: 0 });
+    assert_eq!(cpu.pc, 0x202);
+
+    cpu.execute(Instruction::SkipKeyReleased { x: 0 });
+    assert_eq!(cpu.pc, 0x202);
+
+    cpu.set_key(0x5, false);
+    cpu.execute(Instruction::SkipKeyPressed { x: 0 });
+    assert_eq!(cpu.pc, 0x202);
+
+    cpu.execute(Instruction::SkipKeyReleased { x: 0 });
+    assert_eq!(cpu.pc, 0x204);
+}
+
+#[test]
+fn execute_wait_key_waits_for_press_and_release() {
+    let mut cpu = Cpu::new();
+    cpu.load_rom(&[0xF0, 0x0A, 0x00, 0xE0]);
+
+    // Step 1: no key pressed -> PC rewinds to 0x200
+    cpu.step();
+    assert_eq!(cpu.pc, 0x200);
+    assert_eq!(cpu.waiting_key, None);
+
+    // Step 2: key 0xA pressed -> captured, PC still rewinds while held
+    cpu.set_key(0xA, true);
+    cpu.step();
+    assert_eq!(cpu.pc, 0x200);
+    assert_eq!(cpu.waiting_key, Some(0xA));
+
+    // Step 3: key still held -> continues waiting
+    cpu.step();
+    assert_eq!(cpu.pc, 0x200);
+
+    // Step 4: key released -> stores key in V0 and advances to 0x202
+    cpu.set_key(0xA, false);
+    cpu.step();
+    assert_eq!(cpu.pc, 0x202);
+    assert_eq!(cpu.registers[0], 0xA);
+    assert_eq!(cpu.waiting_key, None);
+}
+
+#[test]
+fn execute_timers_and_sound_active() {
+    let mut cpu = Cpu::new();
+    cpu.registers[0] = 2;
+    cpu.registers[1] = 1;
+
+    cpu.execute(Instruction::SetDelayTimer { x: 0 });
+    cpu.execute(Instruction::SetSoundTimer { x: 1 });
+    assert!(cpu.sound_active());
+
+    cpu.execute(Instruction::ReadDelayTimer { x: 2 });
+    assert_eq!(cpu.registers[2], 2);
+
+    cpu.tick_timers();
+    assert!(!cpu.sound_active());
+    cpu.execute(Instruction::ReadDelayTimer { x: 2 });
+    assert_eq!(cpu.registers[2], 1);
+
+    // Saturates at zero rather than underflowing
+    cpu.tick_timers();
+    cpu.tick_timers();
+    assert!(!cpu.sound_active());
+    cpu.execute(Instruction::ReadDelayTimer { x: 2 });
+    assert_eq!(cpu.registers[2], 0);
+}
+
+#[test]
+fn execute_jump_with_v0_adds_v0() {
     let mut cpu = Cpu::new();
     cpu.registers[0] = 0x04;
     cpu.registers[3] = 0x99;
 
-    cpu.execute(Instruction::JumpVN { nnn: 0x320 });
+    cpu.execute(Instruction::JumpWithV0 { addr: 0x320 });
     assert_eq!(cpu.pc, 0x324);
 }
 
@@ -284,43 +342,43 @@ fn execute_rand_applies_mask_deterministically() {
     cpu.rng_state = 0x1234_5678;
 
     let initial_state = cpu.rng_state;
-    cpu.execute(Instruction::Rand { x: 0, nn: 0x0F });
+    cpu.execute(Instruction::Rand { x: 0, mask: 0x0F });
     assert_ne!(cpu.rng_state, initial_state);
     assert_eq!(cpu.registers[0] & !0x0F, 0);
 
-    cpu.execute(Instruction::Rand { x: 1, nn: 0x00 });
+    cpu.execute(Instruction::Rand { x: 1, mask: 0x00 });
     assert_eq!(cpu.registers[1], 0x00);
 }
 
 #[test]
-fn execute_add_vx_i_and_font_i() {
+fn execute_add_to_index_and_set_index_to_font() {
     let mut cpu = Cpu::new();
 
-    // AddVxI: normal add, wrapping add, and leaves VF untouched on COSMAC VIP
+    // AddToIndex: normal add, wrapping add, and leaves VF untouched on COSMAC VIP
     cpu.i = 0x200;
     cpu.registers[0] = 0x05;
-    cpu.registers[0xF] = 1;
-    cpu.execute(Instruction::AddVxI { x: 0 });
+    cpu.registers[VF] = 1;
+    cpu.execute(Instruction::AddToIndex { x: 0 });
     assert_eq!(cpu.i, 0x205);
-    assert_eq!(cpu.registers[0xF], 1);
+    assert_eq!(cpu.registers[VF], 1);
 
     cpu.i = 0xFFF8;
     cpu.registers[0] = 0x10;
-    cpu.execute(Instruction::AddVxI { x: 0 });
+    cpu.execute(Instruction::AddToIndex { x: 0 });
     assert_eq!(cpu.i, 0x0008);
-    assert_eq!(cpu.registers[0xF], 1);
+    assert_eq!(cpu.registers[VF], 1);
 
-    // FontI: low nibble selects 5-byte font sprite offset from FONT_START
+    // SetIndexToFont: low nibble selects 5-byte font sprite offset from FONT_START
     cpu.registers[0] = 0x00;
-    cpu.execute(Instruction::FontI { x: 0 });
+    cpu.execute(Instruction::SetIndexToFont { x: 0 });
     assert_eq!(cpu.i, FONT_START);
 
     cpu.registers[0] = 0x0F;
-    cpu.execute(Instruction::FontI { x: 0 });
+    cpu.execute(Instruction::SetIndexToFont { x: 0 });
     assert_eq!(cpu.i, FONT_START + 75);
 
     cpu.registers[0] = 0x1A;
-    cpu.execute(Instruction::FontI { x: 0 });
+    cpu.execute(Instruction::SetIndexToFont { x: 0 });
     assert_eq!(cpu.i, FONT_START + 50);
 }
 
@@ -336,7 +394,7 @@ fn execute_bcd_stores_decimal_digits() {
         (255, [2, 5, 5]),
     ] {
         cpu.registers[0] = value;
-        cpu.execute(Instruction::Bcd { x: 0 });
+        cpu.execute(Instruction::StoreBcd { x: 0 });
         assert_eq!(&cpu.memory[0x300..0x303], &expected);
     }
 }
@@ -349,14 +407,14 @@ fn execute_alu_ops() {
     cpu.registers[1] = 0x03;
 
     // Assign does not touch VF
-    cpu.registers[0xF] = 1;
+    cpu.registers[VF] = 1;
     cpu.execute(Instruction::Alu {
         dst: 2,
         src: 0,
         op: AluOp::Assign,
     });
     assert_eq!(cpu.registers[2], 0x0A);
-    assert_eq!(cpu.registers[0xF], 1);
+    assert_eq!(cpu.registers[VF], 1);
 
     // OR, AND, XOR always reset VF = 0 on COSMAC VIP
     cpu.execute(Instruction::Alu {
@@ -365,25 +423,25 @@ fn execute_alu_ops() {
         op: AluOp::Or,
     });
     assert_eq!(cpu.registers[2], 0x0B);
-    assert_eq!(cpu.registers[0xF], 0);
+    assert_eq!(cpu.registers[VF], 0);
 
-    cpu.registers[0xF] = 1;
+    cpu.registers[VF] = 1;
     cpu.execute(Instruction::Alu {
         dst: 2,
         src: 0,
         op: AluOp::And,
     });
     assert_eq!(cpu.registers[2], 0x0A);
-    assert_eq!(cpu.registers[0xF], 0);
+    assert_eq!(cpu.registers[VF], 0);
 
-    cpu.registers[0xF] = 1;
+    cpu.registers[VF] = 1;
     cpu.execute(Instruction::Alu {
         dst: 2,
         src: 1,
         op: AluOp::Xor,
     });
     assert_eq!(cpu.registers[2], 0x09);
-    assert_eq!(cpu.registers[0xF], 0);
+    assert_eq!(cpu.registers[VF], 0);
 
     // Add: overflow sets VF = 1, no overflow sets VF = 0
     cpu.registers[2] = 0xFF;
@@ -393,7 +451,7 @@ fn execute_alu_ops() {
         op: AluOp::Add,
     });
     assert_eq!(cpu.registers[2], 0x02);
-    assert_eq!(cpu.registers[0xF], 1);
+    assert_eq!(cpu.registers[VF], 1);
 
     cpu.execute(Instruction::Alu {
         dst: 2,
@@ -401,7 +459,7 @@ fn execute_alu_ops() {
         op: AluOp::Add,
     });
     assert_eq!(cpu.registers[2], 0x05);
-    assert_eq!(cpu.registers[0xF], 0);
+    assert_eq!(cpu.registers[VF], 0);
 
     // Sub: no borrow (vx >= vy) sets VF = 1, borrow sets VF = 0
     cpu.execute(Instruction::Alu {
@@ -410,7 +468,7 @@ fn execute_alu_ops() {
         op: AluOp::Sub,
     });
     assert_eq!(cpu.registers[0], 0x07);
-    assert_eq!(cpu.registers[0xF], 1);
+    assert_eq!(cpu.registers[VF], 1);
 
     cpu.registers[0] = 0x02;
     cpu.execute(Instruction::Alu {
@@ -419,7 +477,7 @@ fn execute_alu_ops() {
         op: AluOp::Sub,
     });
     assert_eq!(cpu.registers[0], 0xFF);
-    assert_eq!(cpu.registers[0xF], 0);
+    assert_eq!(cpu.registers[VF], 0);
 
     // Shr shifts VY (not VX) into VX and puts shifted-out LSB into VF
     cpu.registers[0] = 0xAA;
@@ -430,28 +488,28 @@ fn execute_alu_ops() {
         op: AluOp::Shr,
     });
     assert_eq!(cpu.registers[0], 0x01);
-    assert_eq!(cpu.registers[0xF], 1);
+    assert_eq!(cpu.registers[VF], 1);
 
-    // SubRev: vy - vx, VF = 1 if no borrow (vy >= vx), else 0
+    // ReverseSub: vy - vx, VF = 1 if no borrow (vy >= vx), else 0
     cpu.registers[0] = 0x07;
     cpu.registers[1] = 0x05;
     cpu.execute(Instruction::Alu {
         dst: 1,
         src: 0,
-        op: AluOp::SubRev,
+        op: AluOp::ReverseSub,
     });
     assert_eq!(cpu.registers[1], 0x02);
-    assert_eq!(cpu.registers[0xF], 1);
+    assert_eq!(cpu.registers[VF], 1);
 
     cpu.registers[0] = 0x01;
     cpu.registers[1] = 0x05;
     cpu.execute(Instruction::Alu {
         dst: 1,
         src: 0,
-        op: AluOp::SubRev,
+        op: AluOp::ReverseSub,
     });
     assert_eq!(cpu.registers[1], 0xFC);
-    assert_eq!(cpu.registers[0xF], 0);
+    assert_eq!(cpu.registers[VF], 0);
 
     // Shl shifts VY (not VX) into VX and puts shifted-out MSB into VF
     cpu.registers[2] = 0x00;
@@ -462,38 +520,38 @@ fn execute_alu_ops() {
         op: AluOp::Shl,
     });
     assert_eq!(cpu.registers[2], 0xFC);
-    assert_eq!(cpu.registers[0xF], 1);
+    assert_eq!(cpu.registers[VF], 1);
 }
 
 #[test]
 fn execute_alu_dst_vf_keeps_flag() {
     let mut cpu = Cpu::new();
 
-    cpu.registers[0xF] = 0xFF;
+    cpu.registers[VF] = 0xFF;
     cpu.registers[1] = 0x01;
     cpu.execute(Instruction::Alu {
-        dst: 0xF,
+        dst: VF as u8,
         src: 1,
         op: AluOp::Add,
     });
-    assert_eq!(cpu.registers[0xF], 1);
+    assert_eq!(cpu.registers[VF], 1);
 
-    cpu.registers[0xF] = 0x02;
+    cpu.registers[VF] = 0x02;
     cpu.registers[1] = 0x05;
     cpu.execute(Instruction::Alu {
-        dst: 0xF,
+        dst: VF as u8,
         src: 1,
         op: AluOp::Sub,
     });
-    assert_eq!(cpu.registers[0xF], 0);
+    assert_eq!(cpu.registers[VF], 0);
 
     cpu.registers[1] = 0x80;
     cpu.execute(Instruction::Alu {
-        dst: 0xF,
+        dst: VF as u8,
         src: 1,
         op: AluOp::Shl,
     });
-    assert_eq!(cpu.registers[0xF], 1);
+    assert_eq!(cpu.registers[VF], 1);
 }
 
 #[test]
@@ -516,40 +574,15 @@ fn run_sample_program() {
     cpu.load_rom(&rom);
     cpu.memory[0x000..0x003].copy_from_slice(&[0x0A, 0x03, 0xFF]);
 
-    cpu.run();
+    for _ in 0..11 {
+        cpu.step();
+    }
 
     assert_eq!(cpu.pc as usize, 0x200 + rom.len());
     assert_eq!(cpu.i, 0x007);
     assert_eq!(&cpu.registers[0..4], &[1, 0xFE, 0xFC, 9]);
-    assert_eq!(cpu.registers[0xF], 1);
+    assert_eq!(cpu.registers[VF], 1);
     assert_eq!(&cpu.memory[0x003..0x007], &[1, 0xFE, 0xFC, 9]);
-}
-
-#[test]
-fn decode_display_and_control_opcodes() {
-    let cpu = Cpu::new();
-
-    assert!(matches!(cpu.decode([0x00, 0xE0]), Instruction::Clear));
-    assert!(matches!(
-        cpu.decode([0x12, 0x28]),
-        Instruction::Jump { nnn: 0x228 }
-    ));
-    assert!(matches!(
-        cpu.decode([0x60, 0x0C]),
-        Instruction::SetX { x: 0, nn: 0x0C }
-    ));
-    assert!(matches!(
-        cpu.decode([0x70, 0x09]),
-        Instruction::AddX { x: 0, nn: 0x09 }
-    ));
-    assert!(matches!(
-        cpu.decode([0xA2, 0x2A]),
-        Instruction::SetIndex { nnn: 0x22A }
-    ));
-    assert!(matches!(
-        cpu.decode([0xD0, 0x1F]),
-        Instruction::Draw { x: 0, y: 1, n: 15 }
-    ));
 }
 
 #[test]
@@ -561,18 +594,18 @@ fn execute_clear_jump_set_add_index() {
     cpu.execute(Instruction::Clear);
     assert!(cpu.display.iter().all(|&px| !px));
 
-    cpu.execute(Instruction::Jump { nnn: 0x300 });
+    cpu.execute(Instruction::Jump { addr: 0x300 });
     assert_eq!(cpu.pc, 0x300);
 
-    cpu.execute(Instruction::SetX { x: 0, nn: 0xFE });
+    cpu.execute(Instruction::SetReg { x: 0, byte: 0xFE });
     assert_eq!(cpu.registers[0], 0xFE);
 
-    cpu.registers[0xF] = 0;
-    cpu.execute(Instruction::AddX { x: 0, nn: 0x05 });
+    cpu.registers[VF] = 0;
+    cpu.execute(Instruction::AddReg { x: 0, byte: 0x05 });
     assert_eq!(cpu.registers[0], 0x03);
-    assert_eq!(cpu.registers[0xF], 0);
+    assert_eq!(cpu.registers[VF], 0);
 
-    cpu.execute(Instruction::SetIndex { nnn: 0x22A });
+    cpu.execute(Instruction::SetIndex { addr: 0x22A });
     assert_eq!(cpu.i, 0x22A);
 }
 
@@ -585,23 +618,35 @@ fn execute_draw_collision_and_clipping() {
     // First draw sets pixels with no collision
     cpu.registers[0] = 2;
     cpu.registers[1] = 3;
-    cpu.execute(Instruction::Draw { x: 0, y: 1, n: 1 });
-    assert_eq!(cpu.registers[0xF], 0);
+    cpu.execute(Instruction::Draw {
+        x: 0,
+        y: 1,
+        height: 1,
+    });
+    assert_eq!(cpu.registers[VF], 0);
     assert!(cpu.display[3 * SCREEN_WIDTH + 2]);
     assert!(!cpu.display[3 * SCREEN_WIDTH + 3]);
     assert!(cpu.display[3 * SCREEN_WIDTH + 4]);
 
     // Second draw at the same position XORs them off and sets VF = 1
-    cpu.execute(Instruction::Draw { x: 0, y: 1, n: 1 });
-    assert_eq!(cpu.registers[0xF], 1);
+    cpu.execute(Instruction::Draw {
+        x: 0,
+        y: 1,
+        height: 1,
+    });
+    assert_eq!(cpu.registers[VF], 1);
     assert!(!cpu.display[3 * SCREEN_WIDTH + 2]);
     assert!(!cpu.display[3 * SCREEN_WIDTH + 4]);
 
     // Starting coordinates wrap modulo 64 / 32
     cpu.registers[0] = 66; // 66 % 64 == 2
     cpu.registers[1] = 35; // 35 % 32 == 3
-    cpu.execute(Instruction::Draw { x: 0, y: 1, n: 1 });
-    assert_eq!(cpu.registers[0xF], 0);
+    cpu.execute(Instruction::Draw {
+        x: 0,
+        y: 1,
+        height: 1,
+    });
+    assert_eq!(cpu.registers[VF], 0);
     assert!(cpu.display[3 * SCREEN_WIDTH + 2]);
     assert!(cpu.display[3 * SCREEN_WIDTH + 4]);
 
@@ -611,8 +656,12 @@ fn execute_draw_collision_and_clipping() {
     cpu.memory[0x301] = 0xFF;
     cpu.registers[0] = 62;
     cpu.registers[1] = 31;
-    cpu.execute(Instruction::Draw { x: 0, y: 1, n: 2 });
-    assert_eq!(cpu.registers[0xF], 0);
+    cpu.execute(Instruction::Draw {
+        x: 0,
+        y: 1,
+        height: 2,
+    });
+    assert_eq!(cpu.registers[VF], 0);
     assert!(cpu.display[31 * SCREEN_WIDTH + 62]);
     assert!(cpu.display[31 * SCREEN_WIDTH + 63]);
     assert!(!cpu.display[31 * SCREEN_WIDTH]);
@@ -667,7 +716,6 @@ fn ibm_logo_rom_renders_correctly() {
     }
 
     let rendered = cpu.render_display();
-    println!("{rendered}");
 
     let expected_rows = [
         "            ######## #########   #####         #####            ",
@@ -693,7 +741,7 @@ fn ibm_logo_rom_renders_correctly() {
     assert_eq!(cpu.i, 0x275);
     assert_eq!(cpu.registers[0], 49);
     assert_eq!(cpu.registers[1], 8);
-    assert_eq!(cpu.registers[0xF], 0);
+    assert_eq!(cpu.registers[VF], 0);
     assert_eq!(rendered, expected);
 }
 
@@ -706,17 +754,25 @@ fn fontset_loaded_and_fx29_draws_digit() {
     cpu.registers[0] = 0x00;
     cpu.registers[1] = 0;
     cpu.registers[2] = 0;
-    cpu.execute(Instruction::FontI { x: 0 });
-    cpu.execute(Instruction::Draw { x: 1, y: 2, n: 5 });
-    assert_eq!(cpu.registers[0xF], 0);
+    cpu.execute(Instruction::SetIndexToFont { x: 0 });
+    cpu.execute(Instruction::Draw {
+        x: 1,
+        y: 2,
+        height: 5,
+    });
+    assert_eq!(cpu.registers[VF], 0);
 
     // Draw glyph 'A' via low-nibble masking (0x1A -> 0x0A) at (6, 0)
     cpu.registers[0] = 0x1A;
     cpu.registers[1] = 6;
     cpu.registers[2] = 0;
-    cpu.execute(Instruction::FontI { x: 0 });
-    cpu.execute(Instruction::Draw { x: 1, y: 2, n: 5 });
-    assert_eq!(cpu.registers[0xF], 0);
+    cpu.execute(Instruction::SetIndexToFont { x: 0 });
+    cpu.execute(Instruction::Draw {
+        x: 1,
+        y: 2,
+        height: 5,
+    });
+    assert_eq!(cpu.registers[VF], 0);
 
     let rendered = cpu.render_display();
     let rows: Vec<&str> = rendered.lines().take(5).collect();

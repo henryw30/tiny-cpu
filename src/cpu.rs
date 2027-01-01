@@ -1,15 +1,18 @@
 use std::fmt;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+const MEMORY_SIZE: usize = 4096;
 const NUM_REGISTERS: usize = 16;
+const VF: usize = 0xF;
 const NUM_KEYS: usize = 16;
 const STACK_SIZE: usize = 16;
-const SCREEN_WIDTH: usize = 64;
-const SCREEN_HEIGHT: usize = 32;
-const CHAR_WIDTH: u8 = 8;
+pub const SCREEN_WIDTH: usize = 64;
+pub const SCREEN_HEIGHT: usize = 32;
+const SPRITE_WIDTH: usize = 8;
 const START_ADDR: u16 = 0x200;
 const FONT_START: u16 = 0x050;
-pub const MAX_ROM_SIZE: usize = 4096 - START_ADDR as usize;
+const FONT_GLYPH_HEIGHT: u16 = 5;
+pub const MAX_ROM_SIZE: usize = MEMORY_SIZE - START_ADDR as usize;
 
 const FONTSET: [u8; 80] = [
     0xF0, 0x90, 0x90, 0x90, 0xF0, // 0
@@ -30,7 +33,7 @@ const FONTSET: [u8; 80] = [
     0xF0, 0x80, 0xF0, 0x80, 0x80, // F
 ];
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AluOp {
     Assign,
     Or,
@@ -38,38 +41,38 @@ pub enum AluOp {
     Xor,
     Add,
     Sub,
-    SubRev,
+    ReverseSub,
     Shr,
     Shl,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Instruction {
-    Load { x: u8 },
-    Store { x: u8 },
     Clear,
     Ret,
-    Jump { nnn: u16 },
-    Call { nnn: u16 },
-    SkipEqual { x: u8, nn: u8 },
-    SkipNotEqual { x: u8, nn: u8 },
-    SkipXY { x: u8, y: u8 },
-    SkipNotXY { x: u8, y: u8 },
-    SetX { x: u8, nn: u8 },
-    AddX { x: u8, nn: u8 },
-    SetIndex { nnn: u16 },
-    JumpVN { nnn: u16 },
-    Rand { x: u8, nn: u8 },
-    Draw { x: u8, y: u8, n: u8 },
-    SkipIf { x: u8 },
-    SkipIfNot { x: u8 },
-    SetVxDelay { x: u8 },
+    Jump { addr: u16 },
+    Call { addr: u16 },
+    SkipEqByte { x: u8, byte: u8 },
+    SkipNeByte { x: u8, byte: u8 },
+    SkipEqReg { x: u8, y: u8 },
+    SkipNeReg { x: u8, y: u8 },
+    SetReg { x: u8, byte: u8 },
+    AddReg { x: u8, byte: u8 },
+    SetIndex { addr: u16 },
+    JumpWithV0 { addr: u16 },
+    Rand { x: u8, mask: u8 },
+    Draw { x: u8, y: u8, height: u8 },
+    SkipKeyPressed { x: u8 },
+    SkipKeyReleased { x: u8 },
+    ReadDelayTimer { x: u8 },
     WaitKey { x: u8 },
-    SetDelay { x: u8 },
-    SetSound { x: u8 },
-    AddVxI { x: u8 },
-    FontI { x: u8 },
-    Bcd { x: u8 },
+    SetDelayTimer { x: u8 },
+    SetSoundTimer { x: u8 },
+    AddToIndex { x: u8 },
+    SetIndexToFont { x: u8 },
+    StoreBcd { x: u8 },
+    StoreRegs { max_reg: u8 },
+    LoadRegs { max_reg: u8 },
     Alu { dst: u8, src: u8, op: AluOp },
 }
 
@@ -84,7 +87,7 @@ pub struct Cpu {
     delay_timer: u8,
     sound_timer: u8,
 
-    memory: [u8; 4096],
+    memory: [u8; MEMORY_SIZE],
     keys: [bool; NUM_KEYS],
     waiting_key: Option<u8>,
 }
@@ -94,9 +97,19 @@ impl fmt::Display for Cpu {
         write!(
             f,
             "PC: {:#05X} | I: {:#05X} | SP: {:X} | VF: {:02X} | V: {:02X?}",
-            self.pc, self.i, self.sp, self.registers[0xF], self.registers,
+            self.pc, self.i, self.sp, self.registers[VF], self.registers,
         )
     }
+}
+
+impl Default for Cpu {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn unknown_opcode(raw: [u8; 2]) -> ! {
+    panic!("unknown opcode: {:#06X}", u16::from_be_bytes(raw));
 }
 
 impl Cpu {
@@ -107,7 +120,7 @@ impl Cpu {
             .unwrap_or(0xACE1)
             .max(1);
 
-        let mut memory = [0; 4096];
+        let mut memory = [0; MEMORY_SIZE];
         let font_start = FONT_START as usize;
         memory[font_start..font_start + FONTSET.len()].copy_from_slice(&FONTSET);
 
@@ -128,9 +141,27 @@ impl Cpu {
     }
 
     pub fn load_rom(&mut self, rom: &[u8]) {
-        let start = 0x200;
-        let end = start + rom.len();
-        self.memory[start..end].copy_from_slice(rom);
+        assert!(
+            rom.len() <= MAX_ROM_SIZE,
+            "ROM is {} bytes (max supported size is {MAX_ROM_SIZE} bytes)",
+            rom.len()
+        );
+        let start = START_ADDR as usize;
+        self.memory[start..start + rom.len()].copy_from_slice(rom);
+    }
+
+    fn reg(&self, index: u8) -> u8 {
+        self.registers[index as usize]
+    }
+
+    fn set_reg(&mut self, index: u8, value: u8) {
+        self.registers[index as usize] = value;
+    }
+
+    fn skip_if(&mut self, condition: bool) {
+        if condition {
+            self.pc += 2;
+        }
     }
 
     fn rand_byte(&mut self) -> u8 {
@@ -144,10 +175,13 @@ impl Cpu {
     }
 
     pub fn fetch(&mut self) -> [u8; 2] {
-        let bytes = [
-            self.memory[self.pc as usize],
-            self.memory[self.pc as usize + 1],
-        ];
+        let pc = self.pc as usize;
+        assert!(
+            pc + 1 < MEMORY_SIZE,
+            "program counter out of bounds: {:#05X}",
+            self.pc
+        );
+        let bytes = [self.memory[pc], self.memory[pc + 1]];
         self.pc += 2;
         bytes
     }
@@ -155,8 +189,19 @@ impl Cpu {
     pub fn decode(&self, raw: [u8; 2]) -> Instruction {
         let [hi, lo] = raw;
         let (op, x, y, n) = (hi >> 4, hi & 0x0F, lo >> 4, lo & 0x0F);
+        let addr = u16::from_be_bytes(raw) & 0x0FFF;
+        let byte = lo;
 
         match (op, x, y, n) {
+            (0x0, 0x0, 0xE, 0x0) => Instruction::Clear,
+            (0x0, 0x0, 0xE, 0xE) => Instruction::Ret,
+            (0x1, _, _, _) => Instruction::Jump { addr },
+            (0x2, _, _, _) => Instruction::Call { addr },
+            (0x3, _, _, _) => Instruction::SkipEqByte { x, byte },
+            (0x4, _, _, _) => Instruction::SkipNeByte { x, byte },
+            (0x5, _, _, 0x0) => Instruction::SkipEqReg { x, y },
+            (0x6, _, _, _) => Instruction::SetReg { x, byte },
+            (0x7, _, _, _) => Instruction::AddReg { x, byte },
             (0x8, dst, src, sub) => {
                 let alu_op = match sub {
                     0x0 => AluOp::Assign,
@@ -166,9 +211,9 @@ impl Cpu {
                     0x4 => AluOp::Add,
                     0x5 => AluOp::Sub,
                     0x6 => AluOp::Shr,
-                    0x7 => AluOp::SubRev,
+                    0x7 => AluOp::ReverseSub,
                     0xE => AluOp::Shl,
-                    _ => panic!("unknown opcode: {:#06X}", u16::from_be_bytes(raw)),
+                    _ => unknown_opcode(raw),
                 };
                 Instruction::Alu {
                     dst,
@@ -176,62 +221,26 @@ impl Cpu {
                     op: alu_op,
                 }
             }
-            (0x0, 0x0, 0xE, 0x0) => Instruction::Clear,
-            (0x0, 0x0, 0xE, 0xE) => Instruction::Ret,
-            (0x1, _, _, _) => {
-                let nnn = ((x as u16) << 8) | ((y as u16) << 4) | (n as u16);
-                Instruction::Jump { nnn }
-            }
-            (0x2, _, _, _) => {
-                let nnn = ((x as u16) << 8) | ((y as u16) << 4) | (n as u16);
-                Instruction::Call { nnn }
-            }
-            (0x3, _, _, _) => {
-                let nn = (y << 4) | n;
-                Instruction::SkipEqual { x, nn }
-            }
-            (0x4, _, _, _) => {
-                let nn = (y << 4) | n;
-                Instruction::SkipNotEqual { x, nn }
-            }
-            (0x5, _, _, 0x0) => Instruction::SkipXY { x, y },
-            (0x6, _, _, _) => {
-                let nn = (y << 4) | n;
-                Instruction::SetX { x, nn }
-            }
-            (0x7, _, _, _) => {
-                let nn = (y << 4) | n;
-                Instruction::AddX { x, nn }
-            }
-            (0x9, _, _, 0x0) => Instruction::SkipNotXY { x, y },
-            (0xA, _, _, _) => {
-                let nnn = ((x as u16) << 8) | ((y as u16) << 4) | (n as u16);
-                Instruction::SetIndex { nnn }
-            }
-            (0xB, _, _, _) => {
-                let nnn = ((x as u16) << 8) | ((y as u16) << 4) | (n as u16);
-                Instruction::JumpVN { nnn }
-            }
-            (0xC, _, _, _) => {
-                let nn = (y << 4) | n;
-                Instruction::Rand { x, nn }
-            }
-            (0xD, _, _, _) => Instruction::Draw { x, y, n },
-            (0xE, _, 0x9, 0xE) => Instruction::SkipIf { x },
-            (0xE, _, 0xA, 0x1) => Instruction::SkipIfNot { x },
+            (0x9, _, _, 0x0) => Instruction::SkipNeReg { x, y },
+            (0xA, _, _, _) => Instruction::SetIndex { addr },
+            (0xB, _, _, _) => Instruction::JumpWithV0 { addr },
+            (0xC, _, _, _) => Instruction::Rand { x, mask: byte },
+            (0xD, _, _, _) => Instruction::Draw { x, y, height: n },
+            (0xE, _, 0x9, 0xE) => Instruction::SkipKeyPressed { x },
+            (0xE, _, 0xA, 0x1) => Instruction::SkipKeyReleased { x },
             (0xF, x, _, _) => match lo {
-                0x07 => Instruction::SetVxDelay { x },
+                0x07 => Instruction::ReadDelayTimer { x },
                 0x0A => Instruction::WaitKey { x },
-                0x15 => Instruction::SetDelay { x },
-                0x18 => Instruction::SetSound { x },
-                0x1E => Instruction::AddVxI { x },
-                0x29 => Instruction::FontI { x },
-                0x33 => Instruction::Bcd { x },
-                0x55 => Instruction::Store { x },
-                0x65 => Instruction::Load { x },
-                _ => panic!("unknown opcode: {:#06X}", u16::from_be_bytes(raw)),
+                0x15 => Instruction::SetDelayTimer { x },
+                0x18 => Instruction::SetSoundTimer { x },
+                0x1E => Instruction::AddToIndex { x },
+                0x29 => Instruction::SetIndexToFont { x },
+                0x33 => Instruction::StoreBcd { x },
+                0x55 => Instruction::StoreRegs { max_reg: x },
+                0x65 => Instruction::LoadRegs { max_reg: x },
+                _ => unknown_opcode(raw),
             },
-            _ => panic!("unknown opcode: {:#06X}", u16::from_be_bytes(raw)),
+            _ => unknown_opcode(raw),
         }
     }
 
@@ -241,125 +250,97 @@ impl Cpu {
                 self.display.fill(false);
             }
             Instruction::Ret => {
+                assert!(self.sp > 0, "call stack underflow");
                 self.sp -= 1;
                 self.pc = self.stack[self.sp];
             }
-            Instruction::Jump { nnn } => self.pc = nnn,
-            Instruction::Call { nnn } => {
+            Instruction::Jump { addr } => self.pc = addr,
+            Instruction::Call { addr } => {
+                assert!(self.sp < STACK_SIZE, "call stack overflow");
                 self.stack[self.sp] = self.pc;
                 self.sp += 1;
-                self.pc = nnn;
+                self.pc = addr;
             }
-            Instruction::SkipEqual { x, nn } => {
-                let vx = self.registers[x as usize];
-                if vx == nn {
-                    self.pc += 2;
-                }
+            Instruction::SkipEqByte { x, byte } => self.skip_if(self.reg(x) == byte),
+            Instruction::SkipNeByte { x, byte } => self.skip_if(self.reg(x) != byte),
+            Instruction::SkipEqReg { x, y } => self.skip_if(self.reg(x) == self.reg(y)),
+            Instruction::SkipNeReg { x, y } => self.skip_if(self.reg(x) != self.reg(y)),
+            Instruction::SetReg { x, byte } => self.set_reg(x, byte),
+            Instruction::AddReg { x, byte } => {
+                self.set_reg(x, self.reg(x).wrapping_add(byte));
             }
-            Instruction::SkipNotEqual { x, nn } => {
-                let vx = self.registers[x as usize];
-                if vx != nn {
-                    self.pc += 2;
-                }
+            Instruction::SetIndex { addr } => self.i = addr,
+            Instruction::JumpWithV0 { addr } => {
+                self.pc = self.registers[0] as u16 + addr;
             }
-            Instruction::SkipXY { x, y } => {
-                if self.registers[x as usize] == self.registers[y as usize] {
-                    self.pc += 2;
-                }
+            Instruction::Rand { x, mask } => {
+                let random = self.rand_byte() & mask;
+                self.set_reg(x, random);
             }
-            Instruction::SkipNotXY { x, y } => {
-                if self.registers[x as usize] != self.registers[y as usize] {
-                    self.pc += 2;
-                }
-            }
-            Instruction::SetX { x, nn } => {
-                self.registers[x as usize] = nn;
-            }
-            Instruction::AddX { x, nn } => {
-                self.registers[x as usize] = self.registers[x as usize].wrapping_add(nn);
-            }
-            Instruction::SetIndex { nnn } => self.i = nnn,
-            Instruction::JumpVN { nnn } => {
-                self.pc = self.registers[0] as u16 + nnn;
-            }
-            Instruction::Rand { x, nn } => {
-                self.registers[x as usize] = self.rand_byte() & nn;
-            }
-            Instruction::Draw { x, y, n } => {
-                self.registers[0xF] = 0;
+            Instruction::Draw { x, y, height } => {
+                self.registers[VF] = 0;
 
-                let (start_x, start_y) = (
-                    self.registers[x as usize] % SCREEN_WIDTH as u8,
-                    self.registers[y as usize] % SCREEN_HEIGHT as u8,
-                );
+                let start_x = self.reg(x) as usize % SCREEN_WIDTH;
+                let start_y = self.reg(y) as usize % SCREEN_HEIGHT;
 
-                for row in 0..n {
-                    let sprite = self.memory[self.i as usize + row as usize];
-                    let draw_y = start_y as usize + row as usize;
+                for row in 0..height as usize {
+                    let draw_y = start_y + row;
                     if draw_y >= SCREEN_HEIGHT {
                         break;
                     }
+                    let sprite_row = self.memory[self.i as usize + row];
 
-                    for col in 0..CHAR_WIDTH {
-                        let draw_x = start_x as usize + col as usize;
+                    for col in 0..SPRITE_WIDTH {
+                        let draw_x = start_x + col;
                         if draw_x >= SCREEN_WIDTH {
                             break;
                         }
-
-                        // Skip if the sprite pixel is off
-                        if (sprite & (0x80 >> col)) == 0 {
+                        if (sprite_row & (0x80 >> col)) == 0 {
                             continue;
                         }
 
-                        let display_idx = draw_y * SCREEN_WIDTH + draw_x;
-                        if self.display[display_idx] {
-                            self.registers[0xF] = 1;
+                        let pixel = &mut self.display[draw_y * SCREEN_WIDTH + draw_x];
+                        if *pixel {
+                            self.registers[VF] = 1;
                         }
-
-                        self.display[display_idx] ^= true;
+                        *pixel ^= true;
                     }
                 }
             }
-            Instruction::SkipIf { x } => {
-                let key = (self.registers[x as usize] & 0x0F) as usize;
-                if self.keys[key] {
-                    self.pc += 2;
-                }
+            Instruction::SkipKeyPressed { x } => {
+                let key = (self.reg(x) & 0x0F) as usize;
+                self.skip_if(self.keys[key]);
             }
-            Instruction::SkipIfNot { x } => {
-                let key = (self.registers[x as usize] & 0x0F) as usize;
-                if !self.keys[key] {
-                    self.pc += 2;
-                }
+            Instruction::SkipKeyReleased { x } => {
+                let key = (self.reg(x) & 0x0F) as usize;
+                self.skip_if(!self.keys[key]);
             }
-            Instruction::Load { x } => {
-                for k in 0..=x {
-                    let idx = (self.i as usize) + (k as usize);
-                    self.registers[k as usize] = self.memory[idx];
-                }
-                self.i = self.i.wrapping_add((x as u16) + 1);
+            Instruction::LoadRegs { max_reg } => {
+                let start = self.i as usize;
+                let count = max_reg as usize + 1;
+                self.registers[..count].copy_from_slice(&self.memory[start..start + count]);
+                self.i = self.i.wrapping_add(count as u16);
             }
-            Instruction::Store { x } => {
-                for k in 0..=x {
-                    let idx = (self.i as usize) + (k as usize);
-                    self.memory[idx] = self.registers[k as usize];
-                }
-                self.i = self.i.wrapping_add((x as u16) + 1);
+            Instruction::StoreRegs { max_reg } => {
+                let start = self.i as usize;
+                let count = max_reg as usize + 1;
+                self.memory[start..start + count].copy_from_slice(&self.registers[..count]);
+                self.i = self.i.wrapping_add(count as u16);
             }
-            Instruction::SetVxDelay { x } => {
-                self.registers[x as usize] = self.delay_timer;
+            Instruction::ReadDelayTimer { x } => {
+                self.set_reg(x, self.delay_timer);
             }
             Instruction::WaitKey { x } => match self.waiting_key {
-                // Key is released
-                Some(k) if !self.keys[k as usize] => {
-                    self.registers[x as usize] = k;
+                // Key was pressed and has now been released: complete the instruction.
+                Some(key) if !self.keys[key as usize] => {
+                    self.set_reg(x, key);
                     self.waiting_key = None;
                 }
-                // Key is still held down
+                // Key is still held down: rewind PC to re-execute on the next cycle.
                 Some(_) => {
                     self.pc -= 2;
                 }
-                // Key is pressed
+                // No key captured yet: record the first pressed key and keep waiting.
                 None => {
                     if let Some(key) = self.keys.iter().position(|&down| down) {
                         self.waiting_key = Some(key as u8);
@@ -367,29 +348,31 @@ impl Cpu {
                     self.pc -= 2;
                 }
             },
-            Instruction::SetDelay { x } => {
-                self.delay_timer = self.registers[x as usize];
+            Instruction::SetDelayTimer { x } => {
+                self.delay_timer = self.reg(x);
             }
-            Instruction::SetSound { x } => {
-                self.sound_timer = self.registers[x as usize];
+            Instruction::SetSoundTimer { x } => {
+                self.sound_timer = self.reg(x);
             }
-            Instruction::AddVxI { x } => {
-                self.i = self.i.wrapping_add(self.registers[x as usize] as u16)
+            Instruction::AddToIndex { x } => {
+                self.i = self.i.wrapping_add(self.reg(x) as u16);
             }
-            Instruction::FontI { x } => {
-                self.i = FONT_START + (self.registers[x as usize] & 0x0F) as u16 * 5;
+            Instruction::SetIndexToFont { x } => {
+                let digit = (self.reg(x) & 0x0F) as u16;
+                self.i = FONT_START + digit * FONT_GLYPH_HEIGHT;
             }
-            Instruction::Bcd { x } => {
-                let vx = self.registers[x as usize];
-                let i = self.i as usize;
+            Instruction::StoreBcd { x } => {
+                let value = self.reg(x);
+                let addr = self.i as usize;
 
-                self.memory[i] = vx / 100;
-                self.memory[i + 1] = (vx / 10) % 10;
-                self.memory[i + 2] = vx % 10;
+                self.memory[addr] = value / 100;
+                self.memory[addr + 1] = (value / 10) % 10;
+                self.memory[addr + 2] = value % 10;
             }
             Instruction::Alu { dst, src, op } => {
-                let (vx, vy) = (self.registers[dst as usize], self.registers[src as usize]);
-                let (result, vf) = match op {
+                let vx = self.reg(dst);
+                let vy = self.reg(src);
+                let (result, flag) = match op {
                     AluOp::Assign => (vy, None),
                     AluOp::Or => (vx | vy, Some(0)),
                     AluOp::And => (vx & vy, Some(0)),
@@ -399,31 +382,25 @@ impl Cpu {
                         (sum, Some(u8::from(overflow)))
                     }
                     AluOp::Sub => (vx.wrapping_sub(vy), Some(u8::from(vx >= vy))),
-                    AluOp::SubRev => (vy.wrapping_sub(vx), Some(u8::from(vy >= vx))),
+                    AluOp::ReverseSub => (vy.wrapping_sub(vx), Some(u8::from(vy >= vx))),
                     AluOp::Shr => (vy >> 1, Some(vy & 0x01)),
                     AluOp::Shl => (vy << 1, Some(vy >> 7)),
                 };
 
-                self.registers[dst as usize] = result;
-                if let Some(flag) = vf {
-                    self.registers[0xF] = flag;
+                self.set_reg(dst, result);
+                if let Some(vf) = flag {
+                    self.registers[VF] = vf;
                 }
             }
         }
-    }
-
-    #[cfg(test)]
-    fn pc(&self) -> u16 {
-        self.pc
     }
 
     pub fn step_with_trace(&mut self) -> (u16, [u8; 2], Instruction) {
         let pc_before = self.pc;
         let raw = self.fetch();
         let instr = self.decode(raw);
-        let trace_instr = instr.clone();
         self.execute(instr);
-        (pc_before, raw, trace_instr)
+        (pc_before, raw, instr)
     }
 
     #[cfg(test)]
@@ -431,24 +408,11 @@ impl Cpu {
         let _ = self.step_with_trace();
     }
 
-    #[cfg(test)]
-    pub fn run(&mut self) {
-        for _ in 0..11 {
-            self.step();
-            println!("{}", self);
-        }
-    }
-
     pub fn render_display(&self) -> String {
         let mut out = String::with_capacity((SCREEN_WIDTH + 1) * SCREEN_HEIGHT);
-        for row in 0..SCREEN_HEIGHT {
-            for col in 0..SCREEN_WIDTH {
-                let ch = if self.display[row * SCREEN_WIDTH + col] {
-                    '#'
-                } else {
-                    ' '
-                };
-                out.push(ch);
+        for row in self.display.as_chunks::<SCREEN_WIDTH>().0 {
+            for &lit in row {
+                out.push(if lit { '#' } else { ' ' });
             }
             out.push('\n');
         }
@@ -456,7 +420,9 @@ impl Cpu {
     }
 
     pub fn set_key(&mut self, key: usize, down: bool) {
-        self.keys[key] = down;
+        if let Some(slot) = self.keys.get_mut(key) {
+            *slot = down;
+        }
     }
 
     pub fn display(&self) -> &[bool] {

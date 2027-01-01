@@ -3,26 +3,67 @@ mod cpu;
 use std::env;
 use std::fs;
 use std::process::ExitCode;
+use std::time::{Duration, Instant};
 
-use cpu::{Cpu, Instruction, MAX_ROM_SIZE};
-use sdl2::audio::{AudioCallback, AudioSpecDesired};
+use cpu::{Cpu, Instruction, MAX_ROM_SIZE, SCREEN_HEIGHT, SCREEN_WIDTH};
+use sdl2::EventPump;
+use sdl2::audio::{AudioCallback, AudioDevice, AudioSpecDesired};
 use sdl2::event::Event;
 use sdl2::keyboard::Scancode;
 use sdl2::pixels::Color;
 use sdl2::rect::Point;
-use std::time::{Duration, Instant};
+use sdl2::render::Canvas;
+use sdl2::video::Window;
 
 const DEFAULT_MAX_STEPS: usize = 10_000;
-const SCREEN_WIDTH: usize = 64;
-const SCREEN_HEIGHT: usize = 32;
-const SCALE: u32 = 10;
-const CYCLES_PER_FRAME: usize = 15;
+const WINDOW_SCALE: u32 = 10;
+const TARGET_FPS: u64 = 60;
+const HEADLESS_CYCLES_PER_FRAME: usize = 15;
+
+const AUDIO_SAMPLE_RATE: i32 = 44_100;
+const AUDIO_BUFFER_SAMPLES: u16 = 512;
+const BEEP_FREQUENCY_HZ: f32 = 440.0;
+const BEEP_AMPLITUDE: f32 = 0.1;
 
 struct CliArgs {
     rom_path: String,
     max_steps: Option<usize>,
     trace: bool,
     headless: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StepOutcome {
+    Continue,
+    Halted,
+}
+
+struct RomProfile {
+    cycles_per_frame: usize,
+    background: Color,
+    foreground: Color,
+    // CHIP-8 key mapped to Spacebar
+    action_key: usize,
+}
+
+struct SquareWave {
+    phase_step: f32,
+    phase: f32,
+}
+
+impl AudioCallback for SquareWave {
+    type Channel = f32;
+
+    fn callback(&mut self, out: &mut [f32]) {
+        for sample in out {
+            *sample = if self.phase < 0.5 {
+                BEEP_AMPLITUDE
+            } else {
+                -BEEP_AMPLITUDE
+            };
+            self.phase = (self.phase + self.phase_step) % 1.0;
+        }
+    }
 }
 
 fn print_usage() {
@@ -36,25 +77,12 @@ fn print_usage() {
          \x20 -h, --help  Show this help message"
     );
 }
-struct SquareWave {
-    step: f32,
-    phase: f32,
-}
-
-impl AudioCallback for SquareWave {
-    type Channel = f32;
-    fn callback(&mut self, out: &mut [f32]) {
-        for sample in out {
-            *sample = if self.phase < 0.5 { 0.1 } else { -0.1 };
-            self.phase = (self.phase + self.step) % 1.0;
-        }
-    }
-}
 
 // Physical layout 1234/QWER/ASDF/ZXCV -> CHIP-8 123C/456D/789E/A0BF
-fn map_key(code: Scancode) -> Option<usize> {
+fn map_key(scancode: Scancode, action_key: usize) -> Option<usize> {
     use Scancode::*;
-    Some(match code {
+    Some(match scancode {
+        Space => action_key,
         Num1 => 0x1,
         Num2 => 0x2,
         Num3 => 0x3,
@@ -134,66 +162,125 @@ fn load_rom(path: &str) -> Result<Vec<u8>, String> {
     Ok(rom)
 }
 
-/// Runs one instruction. Returns true if it was a jump to itself.
-fn step(cpu: &mut Cpu, count: usize, trace: bool) -> bool {
+fn step_cpu(cpu: &mut Cpu, step_count: usize, trace: bool) -> StepOutcome {
     let (pc_before, raw, instr) = cpu.step_with_trace();
     if trace {
         let instr_text = format!("{instr:?}");
         println!(
-            "[{count:04}] {pc_before:#05X}: {:02X}{:02X} {instr_text:<32} | {cpu}",
+            "[{step_count:04}] {pc_before:#05X}: {:02X}{:02X} {instr_text:<32} | {cpu}",
             raw[0], raw[1]
         );
     }
-    // FX0A also leaves pc unchanged while waiting, so check for a real jump.
-    matches!(instr, Instruction::Jump { nnn } if nnn == pc_before)
+    // FX0A also leaves PC unchanged while waiting, so check for a real self-jump.
+    if matches!(instr, Instruction::Jump { addr } if addr == pc_before) {
+        StepOutcome::Halted
+    } else {
+        StepOutcome::Continue
+    }
 }
 
 fn run_headless(cpu: &mut Cpu, args: &CliArgs) {
     let max_steps = args.max_steps.unwrap_or(DEFAULT_MAX_STEPS);
-    for count in 1..=max_steps {
-        let halted = step(cpu, count, args.trace);
+    for step_count in 1..=max_steps {
+        let outcome = step_cpu(cpu, step_count, args.trace);
         // Keep the delay timer moving so ROMs that wait on it can progress.
-        if count % CYCLES_PER_FRAME == 0 {
+        if step_count % HEADLESS_CYCLES_PER_FRAME == 0 {
             cpu.tick_timers();
         }
-        if halted {
-            println!("Halted at self-loop after {count} steps");
+        if outcome == StepOutcome::Halted {
+            println!("Halted at self-loop after {step_count} steps");
             return;
         }
     }
     println!("Reached step limit ({max_steps})");
 }
 
-struct Profile {
-    tickrate: usize,
-    background: Color,
-    foreground: Color,
-    action_key: usize, // the JSON "a" key
+fn profile_for(path: &str) -> RomProfile {
+    if path.ends_with("slipperyslope.ch8") {
+        RomProfile {
+            cycles_per_frame: 30,
+            background: Color::RGB(0xB0, 0xE0, 0xE6),
+            foreground: Color::RGB(0x00, 0x00, 0x80),
+            action_key: 0x6,
+        }
+    } else if path.ends_with("dinorun.ch8") {
+        RomProfile {
+            cycles_per_frame: 15,
+            background: Color::RGB(0xC7, 0xF0, 0xD8),
+            foreground: Color::RGB(0x00, 0x40, 0x20),
+            action_key: 0x5,
+        }
+    } else {
+        RomProfile {
+            cycles_per_frame: 15,
+            background: Color::BLACK,
+            foreground: Color::WHITE,
+            action_key: 0x5,
+        }
+    }
 }
 
-fn profile_for(path: &str) -> Profile {
-    let (tickrate, background, foreground, action_key) = if path.ends_with("slipperyslope.ch8") {
-        (
-            30,
-            Color::RGB(0xB0, 0xE0, 0xE6),
-            Color::RGB(0x00, 0x00, 0x80),
-            0x6,
-        )
-    } else {
-        // Dino Run, also the fallback
-        (
-            15,
-            Color::RGB(0xC7, 0xF0, 0xD8),
-            Color::RGB(0x00, 0x40, 0x20),
-            0x5,
-        )
+fn open_beeper(audio: &sdl2::AudioSubsystem) -> Result<AudioDevice<SquareWave>, String> {
+    let spec = AudioSpecDesired {
+        freq: Some(AUDIO_SAMPLE_RATE),
+        channels: Some(1),
+        samples: Some(AUDIO_BUFFER_SAMPLES),
     };
-    Profile {
-        tickrate,
-        background,
-        foreground,
-        action_key,
+    audio.open_playback(None, &spec, |obtained| SquareWave {
+        phase_step: BEEP_FREQUENCY_HZ / obtained.freq as f32,
+        phase: 0.0,
+    })
+}
+
+/// Polls pending SDL events and updates keypad state. Returns `true` to quit.
+fn handle_events(events: &mut EventPump, cpu: &mut Cpu, action_key: usize) -> bool {
+    for event in events.poll_iter() {
+        match event {
+            Event::Quit { .. }
+            | Event::KeyDown {
+                scancode: Some(Scancode::Escape),
+                ..
+            } => return true,
+            Event::KeyDown {
+                scancode: Some(scancode),
+                ..
+            } => {
+                if let Some(key) = map_key(scancode, action_key) {
+                    cpu.set_key(key, true);
+                }
+            }
+            Event::KeyUp {
+                scancode: Some(scancode),
+                ..
+            } => {
+                if let Some(key) = map_key(scancode, action_key) {
+                    cpu.set_key(key, false);
+                }
+            }
+            _ => {}
+        }
     }
+    false
+}
+
+fn draw_display(
+    canvas: &mut Canvas<Window>,
+    display: &[bool],
+    profile: &RomProfile,
+) -> Result<(), String> {
+    canvas.set_draw_color(profile.background);
+    canvas.clear();
+    canvas.set_draw_color(profile.foreground);
+
+    for (y, row) in display.as_chunks::<SCREEN_WIDTH>().0.iter().enumerate() {
+        for (x, &is_lit) in row.iter().enumerate() {
+            if is_lit {
+                canvas.draw_point(Point::new(x as i32, y as i32))?;
+            }
+        }
+    }
+    canvas.present();
+    Ok(())
 }
 
 fn run_window(cpu: &mut Cpu, args: &CliArgs) -> Result<(), String> {
@@ -204,75 +291,46 @@ fn run_window(cpu: &mut Cpu, args: &CliArgs) -> Result<(), String> {
     let window = video
         .window(
             "CHIP-8",
-            SCREEN_WIDTH as u32 * SCALE,
-            SCREEN_HEIGHT as u32 * SCALE,
+            SCREEN_WIDTH as u32 * WINDOW_SCALE,
+            SCREEN_HEIGHT as u32 * WINDOW_SCALE,
         )
         .position_centered()
         .build()
-        .map_err(|e| e.to_string())?;
-    let mut canvas = window.into_canvas().build().map_err(|e| e.to_string())?;
+        .map_err(|err| err.to_string())?;
+    let mut canvas = window
+        .into_canvas()
+        .build()
+        .map_err(|err| err.to_string())?;
     canvas
         .set_logical_size(SCREEN_WIDTH as u32, SCREEN_HEIGHT as u32)
-        .map_err(|e| e.to_string())?;
+        .map_err(|err| err.to_string())?;
 
-    let spec = AudioSpecDesired {
-        freq: Some(44_100),
-        channels: Some(1),
-        samples: Some(512),
-    };
-    let beeper = audio.open_playback(None, &spec, |spec| SquareWave {
-        step: 440.0 / spec.freq as f32,
-        phase: 0.0,
-    })?;
-
+    let beeper = open_beeper(&audio)?;
     let mut events = sdl.event_pump()?;
-    let frame = Duration::from_nanos(1_000_000_000 / 60);
-    let mut count = 0;
+    let frame_duration = Duration::from_nanos(1_000_000_000 / TARGET_FPS);
+    let profile = profile_for(&args.rom_path);
+
+    let mut step_count = 0;
     let mut halted = false;
 
-    let profile = profile_for(&args.rom_path);
-    let key_for = |sc| match sc {
-        Scancode::Space => Some(profile.action_key),
-        _ => map_key(sc),
-    };
+    loop {
+        let frame_start = Instant::now();
 
-    'running: loop {
-        let start = Instant::now();
-
-        for event in events.poll_iter() {
-            match event {
-                Event::Quit { .. }
-                | Event::KeyDown {
-                    scancode: Some(Scancode::Escape),
-                    ..
-                } => break 'running,
-                Event::KeyDown {
-                    scancode: Some(sc), ..
-                } => {
-                    if let Some(k) = key_for(sc) {
-                        cpu.set_key(k, true);
-                    }
-                }
-                Event::KeyUp {
-                    scancode: Some(sc), ..
-                } => {
-                    if let Some(k) = key_for(sc) {
-                        cpu.set_key(k, false);
-                    }
-                }
-                _ => {}
-            }
+        if handle_events(&mut events, cpu, profile.action_key) {
+            break;
         }
 
-        // After a self-loop, stop executing but keep the window open.
-        for _ in 0..profile.tickrate {
+        // After a self-loop, stop executing instructions but keep the window open.
+        let mut reached_step_limit = false;
+        for _ in 0..profile.cycles_per_frame {
             if halted {
                 break;
             }
-            count += 1;
-            halted = step(cpu, count, args.trace);
-            if args.max_steps == Some(count) {
-                break 'running;
+            step_count += 1;
+            halted = step_cpu(cpu, step_count, args.trace) == StepOutcome::Halted;
+            if args.max_steps == Some(step_count) {
+                reached_step_limit = true;
+                break;
             }
         }
 
@@ -283,20 +341,14 @@ fn run_window(cpu: &mut Cpu, args: &CliArgs) -> Result<(), String> {
         }
         cpu.tick_timers();
 
-        canvas.set_draw_color(profile.background);
-        canvas.clear();
-        canvas.set_draw_color(profile.foreground);
-        for (i, &on) in cpu.display().iter().enumerate() {
-            if on {
-                let x = (i % SCREEN_WIDTH) as i32;
-                let y = (i / SCREEN_WIDTH) as i32;
-                canvas.draw_point(Point::new(x, y))?;
-            }
-        }
-        canvas.present();
+        draw_display(&mut canvas, cpu.display(), &profile)?;
 
-        if let Some(rest) = frame.checked_sub(start.elapsed()) {
-            std::thread::sleep(rest);
+        if reached_step_limit {
+            break;
+        }
+
+        if let Some(remaining) = frame_duration.checked_sub(frame_start.elapsed()) {
+            std::thread::sleep(remaining);
         }
     }
     Ok(())
